@@ -11,16 +11,23 @@ from uuid import UUID
 import logging
 from contextvars import copy_context
 
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import Session
+
+from api.auth_service import translate_db_error
 from api.schemas import AskOut, UbicacionIn
 from api.error_catalog import ErrorCode
 from api.errors import ApiError
 from api.images import imagen_temporal
 from config import MAX_TURNS_LIMIT
-from src.agent import nuevo_thread_id, obtener_estado_hilo
+from src import db
+from src.agent import nuevo_thread_id, obtener_estado_hilo, procesar_turno
 from src.state import (
     ESTADOS_IDENTIFICACION_IMAGEN,
     EstadoProducto,
     IdentificacionImagen,
+    crear_estado_producto,
 )
 from src.tools.describir_imagen import identificar_imagen
 from src.domain import es_consulta_programacion, evaluar_ambito
@@ -653,3 +660,126 @@ def ejecutar_consulta_admitida(
     )
 
     return thread_id, resultado
+
+
+def identificar_imagen_admitida(
+    imagen_adaptada: tuple[bytes, str] | None,
+    *,
+    estado: EstadoProducto | None,
+    presupuesto: PresupuestoEjecucion,
+) -> IdentificacionImagen | AskOut | None:
+    """Identifica una imagen dentro del presupuesto de ejecución."""
+    if imagen_adaptada is None:
+        return None
+
+    presupuesto.comprobar_vigencia()
+
+    datos, formato = imagen_adaptada
+
+    identificacion = identificar_entrada_visual(
+        datos,
+        formato,
+        thread_id=(estado["thread_id"] if estado is not None else None),
+        turnos_consumidos=estado["turnos_consumidos"] if estado is not None else 0
+    )
+
+    presupuesto.comprobar_vigencia()
+
+    return identificacion
+
+
+def preparar_estado_ejecucion(
+    engine: Engine,
+    contexto: AuthContext,
+    thread_id: UUID,
+    *,
+    estado: EstadoProducto | None,
+    presupuesto: PresupuestoEjecucion,
+) -> EstadoProducto:
+    """Prepara el estado operativo y crea la conversación si procede."""
+    presupuesto.comprobar_vigencia()
+
+    if estado is not None:
+        return estado
+
+    api_key_id = contexto.api_key_id
+
+    if api_key_id is None:
+        raise ApiError(ErrorCode.API_KEY_REQUIRED)
+
+    try:
+        with Session(engine) as session:
+            db.create_conversation(session, thread_id, api_key_id)
+
+            session.commit()
+
+    except SQLAlchemyError as exc:
+        raise translate_db_error(exc) from None
+
+    presupuesto.comprobar_vigencia()
+
+    return crear_estado_producto(thread_id=str(thread_id))
+
+
+def ejecutar_turno_worker(
+    engine: Engine,
+    contexto: AuthContext,
+    thread_id: UUID,
+    pregunta: str,
+    *,
+    estado: EstadoProducto | None,
+    presupuesto: PresupuestoEjecucion,
+    ubicacion: UbicacionIn | None = None,
+    max_steps: int | None = None,
+    imagen_adaptada: tuple[bytes, str] | None = None,
+) -> tuple[AskOut, EstadoProducto | None]:
+    """Ejecuta un turno admitido hasta alcanzar una propuesta HITL."""
+    identificacion = identificar_imagen_admitida(
+        imagen_adaptada,
+        estado=estado,
+        presupuesto=presupuesto,
+    )
+
+    if isinstance(identificacion, AskOut):
+        return identificacion, None
+
+    estado_base = preparar_estado_ejecucion(
+        engine,
+        contexto,
+        thread_id,
+        estado=estado,
+        presupuesto=presupuesto,
+    )
+
+    turnos_esperados = estado_base["turnos_consumidos"] + 1
+
+    coordenadas = (
+        {
+            "latitud": ubicacion.latitud,
+            "longitud": ubicacion.longitud,
+        }
+        if ubicacion is not None
+        else None
+    )
+
+    presupuesto.comprobar_vigencia(modifica_checkpoint=True)
+
+    estado_resultante = procesar_turno(
+        estado_base,
+        pregunta,
+        str(thread_id),
+        max_steps=max_steps,
+        ubicacion=coordenadas,
+        identificacion_imagen=identificacion,
+    )
+
+    presupuesto.comprobar_vigencia()
+
+    resultado = validar_resultado_agente(
+        estado_resultante,
+        thread_id=thread_id,
+        turnos_esperados=turnos_esperados,
+        aprobado_esperado=None,
+    )
+
+    return resultado, estado_resultante

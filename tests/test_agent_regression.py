@@ -5,7 +5,7 @@ sin utilizar Gemini, la API municipal ni otros servicios externos.
 """
 
 from __future__ import annotations
-
+import asyncio
 from uuid import UUID
 import json
 from io import BytesIO
@@ -19,17 +19,27 @@ import pytest
 from langchain_core.messages import AIMessage
 from sqlalchemy.engine import Engine
 from sqlmodel import Session
+from fastapi import UploadFile
 
 from PIL import Image
 
-from api.dependencies import reservar_hilo_autorizado
+from api.config import ApiSettings
+from api.rate_limit import crear_limitador, reservar_cuota_comercial
+from api.dependencies import (
+    preparar_consulta,
+    preparar_consulta_multimodal,
+    reservar_hilo_autorizado,
+)
 from api.error_catalog import ErrorCode
 from api.errors import ApiError
 from api.request_context import AuthContext
-from api.schemas import AskOut
-from api.security import generate_secret, hash_secret
+from api.schemas import AskOut, AskIn
+from api.security import generate_secret, hash_secret, hash_password
 from api.service import (
     ControlAdmision,
+    EjecutorAsistente,
+    ejecutar_consulta_admitida,
+    ejecutar_turno_worker,
     identificar_entrada_visual,
     validar_decision_hitl,
     validar_nuevo_turno,
@@ -45,7 +55,7 @@ from config import (
 )
 from src import db
 from src.enums import ApiKeyRole
-from src.models import ApiKey
+from src.models import ApiKey, User
 from src.agent import (
     aprobar_plan,
     nuevo_thread_id,
@@ -1528,3 +1538,325 @@ def test_integracion_estado_operativo_perdido(
         assert conversation.api_key_id == contexto.api_key_id
 
     assert obtener_estado_hilo(str(thread_id)) is None
+
+
+# =========================================================
+# INTEGRACIÓN DEL FLUJO DE CONSULTAS ADMITIDAS
+# =========================================================
+
+
+@pytest.fixture
+def contexto_consulta(clean_db: Engine) -> AuthContext:
+    """Prepara una credencial User para consultas multimodales."""
+    with Session(clean_db) as session:
+        usuario = User(
+            email="integracion@example.com",
+            password_hash=hash_password("PasswordPrueba2026", 4),
+        )
+
+        db.create_user(session, usuario)
+        session.flush()
+
+        api_key = ApiKey(
+            user_id=usuario.id,
+            key_hash=hash_secret(generate_secret()),
+            role=ApiKeyRole.USER,
+        )
+
+        db.create_api_key(session, api_key)
+        session.flush()
+
+        contexto = AuthContext(
+            user_id=usuario.id,
+            api_key_id=api_key.id,
+            role=ApiKeyRole.USER,
+        )
+
+        session.commit()
+
+    return contexto
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "caso, consume_cuota, crea_conversacion",
+    [
+        ("texto", True, True),
+        ("imagen_admitida", True, True),
+        ("imagen_incierta", True, False),
+        ("filtrada", False, False),
+        ("imagen_corrupta", False, False),
+    ],
+)
+def test_integracion_consulta_admitida(
+    aislado: pytest.MonkeyPatch,
+    clean_db: Engine,
+    contexto_consulta: AuthContext,
+    tmp_path: Path,
+    caso: str,
+    consume_cuota: bool,
+    crea_conversacion: bool,
+) -> None:
+    """Integra filtrado, imágenes, admisión, persistencia y grafo."""
+    settings = ApiSettings(
+        ASK_TIMEOUT_SECONDS=5.0,
+        USER_RATE_LIMIT_PER_MINUTE=1,
+    )
+
+    admision = ControlAdmision(settings.AGENT_MAX_WORKERS)
+
+    limitador = crear_limitador(
+        settings,
+        reloj=lambda: 0.0,
+    )
+
+    ejecutor = EjecutorAsistente(
+        settings,
+        admision,
+        limitador,
+    )
+
+    thread_id = uuid4()
+
+    generador = Mock(return_value=str(thread_id))
+
+    aislado.setattr(
+        "api.service.nuevo_thread_id",
+        generador,
+    )
+
+    herramienta = Mock(side_effect=_ejecutor_simulado)
+
+    aislado.setattr(
+        "src.agent_tool_loop.ejecutar_tool_estructurado",
+        herramienta,
+    )
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+
+    aislado.setattr("api.images.ASSETS_DIR", assets)
+    aislado.setattr("src.tools.describir_imagen.ASSETS_DIR", assets)
+
+    descripcion = "Una botella de plástico transparente."
+
+    cliente = Mock()
+
+    cliente.models.generate_content.return_value.text = json.dumps({
+        "estado": (
+            "uncertain" if caso == "imagen_incierta" else "allowed"
+        ),
+        "descripcion": descripcion,
+    })
+
+    crear_cliente = Mock(return_value=cliente)
+
+    aislado.setattr(
+        "src.tools.describir_imagen.crear_cliente_gemini",
+        crear_cliente,
+    )
+
+    multimodal = caso.startswith("imagen_")
+
+    if multimodal:
+        pregunta = "Describe esta imagen."
+
+    elif caso == "filtrada":
+        pregunta = "¿Cómo programo una API?"
+
+    else:
+        pregunta = "¿Dónde tiro una botella de plástico?"
+
+    solicitud = AskIn(
+        pregunta=pregunta,
+        auto_aprobar=False,
+    )
+
+    resultado = None
+    estado_final = None
+
+    try:
+        with ExitStack() as recursos:
+            imagen_adaptada = None
+
+            if multimodal:
+                with BytesIO() as archivo:
+                    if caso == "imagen_corrupta":
+                        archivo.write(b"contenido invalido")
+                    else:
+                        with Image.new("RGB", (20, 20)) as imagen:
+                            imagen.save(archivo, format="PNG")
+
+                    archivo.seek(0)
+
+                    entrada = UploadFile(
+                        file=archivo,
+                        filename="residuo.png",
+                    )
+
+                    if caso == "imagen_corrupta":
+                        with pytest.raises(ApiError) as error:
+                            asyncio.run(
+                                preparar_consulta_multimodal(
+                                    clean_db,
+                                    contexto_consulta,
+                                    solicitud,
+                                    entrada,
+                                    settings,
+                                    admision,
+                                    recursos,
+                                ),
+                            )
+
+                        assert error.value.code == (
+                            ErrorCode.IMAGE_CORRUPTED
+                        )
+
+                    else:
+                        (
+                            texto,
+                            estado,
+                            respuesta,
+                            imagen_adaptada,
+                        ) = asyncio.run(
+                            preparar_consulta_multimodal(
+                                clean_db,
+                                contexto_consulta,
+                                solicitud,
+                                entrada,
+                                settings,
+                                admision,
+                                recursos,
+                            ),
+                        )
+
+            else:
+                texto, estado, respuesta = preparar_consulta(
+                    clean_db,
+                    contexto_consulta,
+                    solicitud,
+                    admision,
+                    recursos,
+                )
+
+            if caso != "imagen_corrupta":
+                if respuesta is not None:
+                    resultado = respuesta
+
+                else:
+                    identificador, retorno = ejecutar_consulta_admitida(
+                        lambda hilo, presupuesto: ejecutar_turno_worker(
+                            clean_db,
+                            contexto_consulta,
+                            hilo,
+                            texto,
+                            estado=estado,
+                            presupuesto=presupuesto,
+                            imagen_adaptada=imagen_adaptada,
+                        ),
+                        recursos,
+                        estado=estado,
+                        contexto=contexto_consulta,
+                        admision=admision,
+                        ejecutor=ejecutor,
+                    )
+
+                    assert identificador == thread_id
+
+                    resultado, estado_final = retorno
+
+    finally:
+        ejecutor.cerrar()
+
+    # Comprueba la persistencia relacional.
+    with Session(clean_db) as session:
+        conversaciones = db.list_api_key_conversations(
+            session,
+            contexto_consulta.api_key_id,
+        )
+
+        assert len(conversaciones) == int(crea_conversacion)
+
+        if crea_conversacion:
+            assert conversaciones[0].id == thread_id
+
+        assert db.list_messages(session, thread_id) == []
+
+    # Comprueba el estado operativo y el contrato público.
+    checkpoint = obtener_estado_hilo(str(thread_id))
+
+    if crea_conversacion:
+        assert isinstance(resultado, AskOut)
+        assert resultado.thread_id == str(thread_id)
+        assert resultado.turnos_consumidos == 1
+        assert resultado.pendiente_hitl is True
+        assert resultado.plan_aprobado is None
+        assert resultado.approval_id is not None
+        assert resultado.done is False
+
+        assert estado_final is not None
+        assert checkpoint == estado_final
+
+    else:
+        assert estado_final is None
+        assert checkpoint is None
+
+        if resultado is not None:
+            assert resultado.thread_id is None
+            assert resultado.turnos_consumidos == 0
+            assert resultado.pendiente_hitl is False
+
+    # Comprueba la contabilización comercial.
+    if not consume_cuota:
+        reservar_cuota_comercial(
+            limitador,
+            contexto_consulta,
+        )
+
+        generador.assert_not_called()
+
+    else:
+        generador.assert_called_once()
+
+    with pytest.raises(ApiError) as error:
+        reservar_cuota_comercial(
+            limitador,
+            contexto_consulta,
+        )
+
+    assert error.value.code == ErrorCode.RATE_LIMIT_EXCEEDED
+
+    # Comprueba las invocaciones externas.
+    if caso in {"imagen_admitida", "imagen_incierta"}:
+        crear_cliente.assert_called_once()
+        cliente.models.generate_content.assert_called_once()
+        cliente.close.assert_called_once()
+
+    else:
+        crear_cliente.assert_not_called()
+
+    if caso == "texto":
+        herramienta.assert_called_once()
+
+    else:
+        herramienta.assert_not_called()
+
+    if caso == "imagen_admitida":
+        assert resultado.respuesta == descripcion
+        assert estado_final["tool_calls_turno"] == 0
+
+    elif caso == "imagen_incierta":
+        assert resultado.motivo == "ambiguedad"
+
+    elif caso == "filtrada":
+        assert resultado.motivo == "fuera_de_dominio"
+
+    # Comprueba la limpieza de los recursos.
+    directorio = assets / ".api_temporal"
+
+    if directorio.exists():
+        assert not list(directorio.iterdir())
+
+    with admision.reservar_hilo(thread_id):
+        with admision.reservar_capacidad():
+            pass
