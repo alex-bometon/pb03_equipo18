@@ -16,6 +16,9 @@ from fastapi.security import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
+from fastapi import Depends, Header, Request, Security, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from api.images import recibir_imagen
 
 from api.exception_handlers import resolve_question_error_code
 from api.schemas import AskIn, AskOut
@@ -648,6 +651,39 @@ def preparar_consulta(
     )
 
     return pregunta, estado, respuesta
+
+
+async def preparar_consulta_multimodal(
+    engine: Engine,
+    context: AuthContext,
+    solicitud: AskIn,
+    imagen: UploadFile,
+    settings: ApiSettings,
+    admision: ControlAdmision,
+    recursos: ExitStack,
+) -> tuple[
+    str,
+    EstadoProducto | None,
+    AskOut | None,
+    tuple[bytes, str] | None,
+]:
+    """Prepara una consulta y adapta su imagen cuando procede."""
+    pregunta, estado, respuesta = await run_in_threadpool(
+        preparar_consulta,
+        engine,
+        context,
+        solicitud,
+        admision,
+        recursos,
+        hay_imagen=True,
+    )
+
+    if respuesta is not None:
+        return pregunta, estado, respuesta, None
+
+    imagen_adaptada = await recibir_imagen(imagen, settings=settings)
+
+    return pregunta, estado, None, imagen_adaptada
 
 
 def list_authorized_threads(

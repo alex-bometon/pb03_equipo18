@@ -17,13 +17,18 @@ from api.service import filtrar_entrada, identificar_entrada_visual
 from src.generation_validation import MENSAJE_ABSTENCION
 from api.error_catalog import ErrorCode
 from api.errors import ApiError
-from api.rate_limit import crear_limitador, reservar_cuota_comercial
+from api.rate_limit import (
+    SlidingWindowLog,
+    crear_limitador,
+    reservar_cuota_comercial,
+)
 from api.request_context import AuthContext
 import api.service as servicio
 from api.service import (
     ControlAdmision,
     EjecutorAsistente,
     PresupuestoEjecucion,
+    ejecutar_consulta_admitida,
     filtrar_entrada,
     identificar_entrada_visual,
     recuperar_estado_operativo,
@@ -1935,3 +1940,188 @@ def test_validar_decision_hitl_obsoleta(
 
     assert error.value.code == ErrorCode.STALE_APPROVAL
     assert resultado_agente == original
+
+
+# =========================================================
+# ADMISIÓN DE CONSULTAS COSTOSAS
+# =========================================================
+
+
+@pytest.mark.parametrize("nueva", [True, False])
+def test_ejecutar_consulta_admitida(
+    recursos_ejecucion: tuple[
+        EjecutorAsistente,
+        ControlAdmision,
+        SlidingWindowLog,
+    ],
+    contexto_free: AuthContext,
+    monkeypatch: pytest.MonkeyPatch,
+    nueva: bool,
+) -> None:
+    """Admite consultas conservando su identidad y bloqueo."""
+    ejecutor, admision, limitador = recursos_ejecucion
+
+    thread_id = uuid4()
+
+    generador = Mock(return_value=str(thread_id))
+
+    monkeypatch.setattr(
+        servicio,
+        "nuevo_thread_id",
+        generador,
+    )
+
+    estado = None
+
+    def tarea(
+        identificador: UUID,
+        presupuesto: PresupuestoEjecucion,
+    ) -> str:
+        """Comprueba los recursos disponibles dentro del worker."""
+        assert identificador == thread_id
+
+        presupuesto.comprobar_vigencia()
+
+        with pytest.raises(ApiError) as error:
+            with admision.reservar_hilo(identificador):
+                pytest.fail("El hilo debe permanecer reservado.")
+
+        assert error.value.code == ErrorCode.THREAD_BUSY
+
+        return "resultado válido"
+
+    with ExitStack() as recursos:
+        if not nueva:
+            estado = crear_estado_producto(
+                thread_id=str(thread_id),
+            )
+
+            recursos.enter_context(
+                admision.reservar_hilo(thread_id),
+            )
+
+        identificador, resultado = ejecutar_consulta_admitida(
+            tarea,
+            recursos,
+            estado=estado,
+            contexto=contexto_free,
+            admision=admision,
+            ejecutor=ejecutor,
+        )
+
+        assert identificador == thread_id
+        assert resultado == "resultado válido"
+
+        with pytest.raises(ApiError) as error:
+            with admision.reservar_hilo(thread_id):
+                pytest.fail("El hilo debe seguir reservado.")
+
+        assert error.value.code == ErrorCode.THREAD_BUSY
+
+    if nueva:
+        generador.assert_called_once()
+    else:
+        generador.assert_not_called()
+
+    with admision.reservar_hilo(thread_id):
+        with admision.reservar_capacidad():
+            pass
+
+    reservar_cuota_comercial(limitador, contexto_free)
+
+    with pytest.raises(ApiError) as error:
+        reservar_cuota_comercial(limitador, contexto_free)
+
+    assert error.value.code == ErrorCode.RATE_LIMIT_EXCEEDED
+
+
+@pytest.mark.parametrize(
+    "caso, codigo",
+    [
+        ("capacidad", ErrorCode.SERVER_BUSY),
+        ("cuota", ErrorCode.RATE_LIMIT_EXCEEDED),
+    ],
+)
+def test_ejecutar_consulta_admitida_rechazada(
+    recursos_ejecucion: tuple[
+        EjecutorAsistente,
+        ControlAdmision,
+        SlidingWindowLog,
+    ],
+    contexto_free: AuthContext,
+    monkeypatch: pytest.MonkeyPatch,
+    caso: str,
+    codigo: ErrorCode,
+) -> None:
+    """Libera el identificador de una consulta no admitida."""
+    ejecutor, admision, limitador = recursos_ejecucion
+
+    thread_id = uuid4()
+
+    generador = Mock(return_value=str(thread_id))
+
+    monkeypatch.setattr(
+        servicio,
+        "nuevo_thread_id",
+        generador,
+    )
+
+    tarea = Mock()
+
+    with ExitStack() as ocupacion:
+        if caso == "capacidad":
+            ocupacion.enter_context(
+                admision.reservar_capacidad(),
+            )
+
+        else:
+            reservar_cuota_comercial(
+                limitador,
+                contexto_free,
+            )
+
+            reservar_cuota_comercial(
+                limitador,
+                contexto_free,
+            )
+
+        with pytest.raises(ApiError) as error:
+            with ExitStack() as recursos:
+                ejecutar_consulta_admitida(
+                    tarea,
+                    recursos,
+                    estado=None,
+                    contexto=contexto_free,
+                    admision=admision,
+                    ejecutor=ejecutor,
+                )
+
+        assert error.value.code == codigo
+
+    tarea.assert_not_called()
+    generador.assert_called_once()
+
+    with admision.reservar_hilo(thread_id):
+        with admision.reservar_capacidad():
+            pass
+
+    if caso == "capacidad":
+        reservar_cuota_comercial(
+            limitador,
+            contexto_free,
+        )
+
+        reservar_cuota_comercial(
+            limitador,
+            contexto_free,
+        )
+
+        with pytest.raises(ApiError) as error:
+            reservar_cuota_comercial(
+                limitador,
+                contexto_free,
+            )
+
+        assert error.value.code == ErrorCode.RATE_LIMIT_EXCEEDED
+
+

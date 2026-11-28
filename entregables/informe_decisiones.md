@@ -132,6 +132,18 @@ La regresión completa ha superado las 1680 pruebas existentes.
 
 La integración HTTP, la coordinación concurrente y la identificación visual previa se completarán en las fases correspondientes.
 
+## Reserva anticipada del identificador — Fase 08
+
+Se ha decidido generar el identificador de una conversación nueva antes de admitir su ejecución costosa.
+
+La alternativa de generarlo dentro del worker requeriría modificar el mecanismo de gestión de bloqueos, timeout e invalidación.
+
+La reserva anticipada permite reutilizar EjecutorAsistente y ControlAdmision sin alterar sus responsabilidades.
+
+El identificador será interno hasta confirmar la creación de la conversación en PostgreSQL. Las respuestas previas al agente, los rechazos de admisión y las imágenes no admitidas semánticamente no crearán conversaciones nuevas.
+
+Esta decisión mantiene la separación entre identidad operativa, persistencia relacional y checkpoint de LangGraph.
+
 ## Material de consulta
 
 - [README](../README.md): entrada al proyecto e instalación.

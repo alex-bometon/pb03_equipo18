@@ -439,10 +439,14 @@ El contrato interno de identificación se define en [05-tools.md](05-tools.md).
 
 | thread_id recibido | Comportamiento |
 |---|---|
-| None u omitido | Generar UUID al admitir la ejecución de LangGraph |
+| None u omitido | Reservar un UUID interno antes de admitir la ejecución costosa |
 | Formato inválido | 422 INVALID_THREAD_ID |
 | UUID inexistente o no autorizado | 404 THREAD_NOT_FOUND |
 | UUID existente y autorizado | Comprobar estado operativo |
+
+El UUID reservado no constituirá una conversación existente hasta confirmar su creación en PostgreSQL.
+
+Las respuestas anteriores a LangGraph no expondrán un UUID nuevo ni crearán una conversación.
 
 El backend no aceptará UUID desconocidos como identificadores de conversaciones nuevas.
 

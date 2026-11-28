@@ -245,23 +245,28 @@ Para POST /ask y POST /ask/image:
 5. Adquirir su bloqueo y validar el estado operativo.
 6. Aplicar el filtrado determinista previo.
 7. Validar y adaptar técnicamente la imagen, cuando corresponda.
-8. Reservar capacidad de ejecución.
-9. Comprobar y registrar atómicamente la cuota comercial.
-10. Admitir la tarea en el executor.
-11. Identificar la imagen, cuando corresponda.
-12. Crear la conversación si procede iniciar LangGraph.
-13. Ejecutar el agente.
-14. Resolver automáticamente HITL cuando se solicite.
-15. Validar el resultado.
-16. Comprobar nuevamente la autorización.
-17. Persistir el turno resuelto.
-18. Devolver la respuesta y liberar los recursos de forma segura.
+8. Generar y reservar el identificador de una conversación nueva, cuando corresponda.
+9. Reservar capacidad de ejecución.
+10. Comprobar y registrar atómicamente la cuota comercial.
+11. Admitir la tarea en el executor.
+12. Identificar la imagen, cuando corresponda.
+13. Crear la conversación si procede iniciar LangGraph.
+14. Ejecutar el agente.
+15. Resolver automáticamente HITL cuando se solicite.
+16. Validar el resultado.
+17. Comprobar nuevamente la autorización.
+18. Persistir el turno resuelto.
+19. Devolver la respuesta y liberar los recursos de forma segura.
 
 Las respuestas anteriores al agente podrán finalizar antes de reservar capacidad.
 
 Las imágenes no admitidas semánticamente no crearán nuevas conversaciones.
 
-Cuando se genere un thread_id nuevo, su bloqueo quedará establecido antes de que la conversación pueda utilizarse desde otra petición.
+Cuando no exista una conversación previa, se generará un thread_id interno y se adquirirá su bloqueo antes de admitir la tarea en el executor.
+
+La reserva no implicará crear una conversación en PostgreSQL ni exponer su identificador al consumidor.
+
+El identificador se descartará si no procede iniciar LangGraph.
 
 El orden de algunas validaciones estructurales podrá depender de FastAPI, sin adelantar operaciones costosas respecto a sus controles.
 

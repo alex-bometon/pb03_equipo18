@@ -16,7 +16,7 @@ from api.error_catalog import ErrorCode
 from api.errors import ApiError
 from api.images import imagen_temporal
 from config import MAX_TURNS_LIMIT
-from src.agent import obtener_estado_hilo
+from src.agent import nuevo_thread_id, obtener_estado_hilo
 from src.state import (
     ESTADOS_IDENTIFICACION_IMAGEN,
     EstadoProducto,
@@ -625,3 +625,31 @@ def validar_decision_hitl(
 
     if estado["approval_id"] != approval_id:
         raise ApiError(ErrorCode.STALE_APPROVAL)
+    
+
+def ejecutar_consulta_admitida(
+    tarea: Callable[[UUID, PresupuestoEjecucion], T],
+    recursos: ExitStack,
+    *,
+    estado: EstadoProducto | None,
+    contexto: AuthContext,
+    admision: ControlAdmision,
+    ejecutor: EjecutorAsistente,
+) -> tuple[UUID, T]:
+    """Reserva la identidad operativa y admite una consulta costosa."""
+    if estado is None:
+        thread_id = UUID(nuevo_thread_id())
+
+        recursos.enter_context(admision.reservar_hilo(thread_id))
+
+    else:
+        thread_id = UUID(estado["thread_id"])
+
+    resultado = ejecutor.ejecutar(
+        lambda presupuesto: tarea(thread_id, presupuesto),
+        recursos,
+        thread_id=thread_id,
+        contexto_cuota=contexto,
+    )
+
+    return thread_id, resultado

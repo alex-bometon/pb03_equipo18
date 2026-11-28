@@ -1,14 +1,19 @@
 """Pruebas de las dependencias de autenticación HTTP."""
 
+import asyncio
+from io import BytesIO
+
+from PIL import Image
+
 from collections.abc import Iterator
 from dataclasses import FrozenInstanceError
 from typing import Annotated
-from unittest.mock import MagicMock, Mock, sentinel
+from unittest.mock import AsyncMock, MagicMock, Mock, sentinel
 from uuid import UUID, uuid4
 from contextlib import ExitStack
 
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, UploadFile
 from fastapi.testclient import TestClient
 from httpx import Response
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
@@ -3210,3 +3215,214 @@ def test_preparar_consulta_validacion_previa(
 
     reserva.assert_not_called()
     filtro.assert_not_called()
+
+
+# =========================================================
+# PREPARACIÓN TÉCNICA MULTIMODAL
+# =========================================================
+
+
+def test_preparar_consulta_multimodal_valida() -> None:
+    """Prepara una consulta y adapta su imagen sin ejecutar el agente."""
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=uuid4(),
+        role=ApiKeyRole.USER,
+    )
+
+    solicitud = AskIn(
+        pregunta="  ¿Dónde reciclo este residuo?  ",
+    )
+
+    with BytesIO() as archivo:
+        with Image.new("RGB", (100, 50), "white") as imagen:
+            imagen.save(archivo, format="PNG")
+
+        archivo.seek(0)
+
+        entrada = UploadFile(
+            file=archivo,
+            filename="residuo.png",
+        )
+
+        with ExitStack() as recursos:
+            pregunta, estado, respuesta, adaptada = asyncio.run(
+                dependencies.preparar_consulta_multimodal(
+                    Mock(spec=Engine),
+                    contexto,
+                    solicitud,
+                    entrada,
+                    ApiSettings(),
+                    ControlAdmision(max_workers=1),
+                    recursos,
+                ),
+            )
+
+    assert pregunta == "¿Dónde reciclo este residuo?"
+    assert estado is None
+    assert respuesta is None
+    assert adaptada is not None
+
+    datos, formato = adaptada
+
+    assert formato == "PNG"
+
+    with Image.open(BytesIO(datos)) as imagen:
+        assert imagen.size == (100, 50)
+        assert imagen.format == "PNG"
+
+def test_preparar_consulta_multimodal_corrupta() -> None:
+    """Propaga los errores de validación técnica de imágenes."""
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=uuid4(),
+        role=ApiKeyRole.USER,
+    )
+
+    solicitud = AskIn(
+        pregunta="¿Dónde reciclo este residuo?",
+    )
+
+    with BytesIO(b"contenido de imagen invalido") as archivo:
+        entrada = UploadFile(
+            file=archivo,
+            filename="residuo.png",
+        )
+
+        with pytest.raises(ApiError) as error:
+            with ExitStack() as recursos:
+                asyncio.run(
+                    dependencies.preparar_consulta_multimodal(
+                        Mock(spec=Engine),
+                        contexto,
+                        solicitud,
+                        entrada,
+                        ApiSettings(),
+                        ControlAdmision(max_workers=1),
+                        recursos,
+                    ),
+                )
+
+    assert error.value.code == ErrorCode.IMAGE_CORRUPTED
+
+
+def test_preparar_consulta_multimodal_filtrada(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Evita adaptar imágenes de consultas fuera del dominio."""
+    recepcion = AsyncMock()
+
+    monkeypatch.setattr(
+        dependencies,
+        "recibir_imagen",
+        recepcion,
+    )
+
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=uuid4(),
+        role=ApiKeyRole.USER,
+    )
+
+    solicitud = AskIn(
+        pregunta="¿Cómo programo una API?",
+    )
+
+    with ExitStack() as recursos:
+        pregunta, estado, respuesta, adaptada = asyncio.run(
+            dependencies.preparar_consulta_multimodal(
+                Mock(spec=Engine),
+                contexto,
+                solicitud,
+                Mock(spec=UploadFile),
+                ApiSettings(),
+                ControlAdmision(max_workers=1),
+                recursos,
+            ),
+        )
+
+    assert pregunta == solicitud.pregunta
+    assert estado is None
+    assert adaptada is None
+    assert isinstance(respuesta, AskOut)
+    assert respuesta.motivo == "fuera_de_dominio"
+    assert respuesta.thread_id is None
+    assert respuesta.turnos_consumidos == 0
+
+    recepcion.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "caso, codigo",
+    [
+        ("free", ErrorCode.INSUFFICIENT_PERMISSIONS),
+        ("pendiente", ErrorCode.PENDING_APPROVAL),
+    ],
+)
+def test_preparar_consulta_multimodal_rechazada(
+    monkeypatch: pytest.MonkeyPatch,
+    caso: str,
+    codigo: ErrorCode,
+) -> None:
+    """Impide procesar imágenes de consultas no admisibles."""
+    recepcion = AsyncMock()
+
+    monkeypatch.setattr(
+        dependencies,
+        "recibir_imagen",
+        recepcion,
+    )
+
+    thread_id = uuid4()
+
+    estado = crear_estado_producto(
+        thread_id=str(thread_id),
+    )
+
+    estado["pendiente_hitl"] = True
+
+    reserva = Mock(return_value=estado)
+
+    monkeypatch.setattr(
+        dependencies,
+        "reservar_hilo_autorizado",
+        reserva,
+    )
+
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=uuid4(),
+        role=(
+            ApiKeyRole.FREE
+            if caso == "free"
+            else ApiKeyRole.USER
+        ),
+    )
+
+    solicitud = AskIn(
+        pregunta="¿Dónde reciclo este residuo?",
+        thread_id=str(thread_id),
+    )
+
+    with pytest.raises(ApiError) as error:
+        with ExitStack() as recursos:
+            asyncio.run(
+                dependencies.preparar_consulta_multimodal(
+                    Mock(spec=Engine),
+                    contexto,
+                    solicitud,
+                    Mock(spec=UploadFile),
+                    ApiSettings(),
+                    ControlAdmision(max_workers=1),
+                    recursos,
+                ),
+            )
+
+    assert error.value.code == codigo
+
+    recepcion.assert_not_called()
+
+    if caso == "free":
+        reserva.assert_not_called()
+    else:
+        reserva.assert_called_once()
