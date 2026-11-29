@@ -40,6 +40,7 @@ from api.schemas import (
     ApiKeyCreatedOut,
     ApiKeyCreateIn,
     ApiKeyOut,
+    ApproveIn,
     AskIn,
     AskOut,
     LoginIn,
@@ -48,7 +49,6 @@ from api.schemas import (
     UbicacionIn,
     UserOut,
 )
-from src.agent import aprobar_plan
 from src.enums import ApiKeyRole
 
 
@@ -1138,11 +1138,19 @@ def _datos_geograficos(estado: EstadoProducto) -> list[dict[str, Any]]:
     return resultados
 
 
-def _registrar_respuesta(resultado: AskOut) -> None:
-    """Conserva una instantánea pública del resultado recibido."""
+def _instantanea_respuesta(resultado: AskOut) -> dict[str, Any]:
+    """Construye la representación visual de una respuesta pública."""
     datos = resultado.model_dump(mode="json")
 
-    st.session_state["rt_mensajes"].append({
+    decision = None
+
+    if resultado.plan_aprobado is True:
+        decision = "aprobado"
+
+    elif resultado.plan_aprobado is False:
+        decision = "rechazado"
+
+    return {
         "rol": "assistant",
         "texto": datos["respuesta"],
         "plan": datos["plan"],
@@ -1153,9 +1161,43 @@ def _registrar_respuesta(resultado: AskOut) -> None:
         "abstencion": datos["abstencion"],
         "motivo": datos["motivo"],
         "error": None,
-        "decision": None,
+        "decision": decision,
         "approval_id": datos["approval_id"],
-    })
+    }
+
+
+def _registrar_respuesta(resultado: AskOut) -> None:
+    """Conserva una instantánea pública del resultado recibido."""
+    st.session_state["rt_mensajes"].append(
+        _instantanea_respuesta(resultado)
+    )
+
+
+def _registrar_decision(
+    approval_id: str,
+    resultado: AskOut,
+) -> None:
+    """Actualiza la propuesta visual resuelta por el backend."""
+    mensajes = st.session_state["rt_mensajes"]
+
+    for registro in reversed(mensajes):
+        if (
+            registro["rol"] != "assistant"
+            or registro.get("approval_id") != approval_id
+            or registro.get("decision") is not None
+        ):
+            continue
+
+        if resultado.plan_aprobado is True:
+            registro.update(_instantanea_respuesta(resultado))
+
+        else:
+            registro["decision"] = "rechazado"
+            registro["respuesta_decision"] = resultado.respuesta
+
+        return
+
+    _registrar_respuesta(resultado)
 
 
 
@@ -1254,57 +1296,108 @@ def _consultar(
     _registrar_respuesta(resultado)
 
 
-def _resolver_hitl(aprobado: bool) -> None:
-    """Reanuda el checkpoint real y actualiza la decisión visible."""
+def _puede_resolver_hitl() -> bool:
+    """Comprueba si existe una propuesta resoluble."""
+    sesion = st.session_state
     estado = _estado()
-    approval_id = estado["approval_id"]
-    if (
-        estado.get("error")
-        or not estado.get("pendiente_hitl")
-        or approval_id is None
-    ):
-        st.session_state.rt_aviso = (
-            "error", "No existe un plan válido pendiente de decisión."
+
+    return (
+        _credenciales_asistente() is not None
+        and not sesion["rt_peticion_en_curso"]
+        and sesion["rt_hilo_disponible"]
+        and estado is not None
+        and estado.pendiente_hitl
+        and estado.thread_id is not None
+        and estado.thread_id == sesion["rt_thread_id"]
+        and estado.approval_id is not None
+        and estado.plan_aprobado is None
+        and not estado.done
+        and estado.error is None
+    )
+
+
+
+def _resolver_hitl(
+    cliente: ApiClient,
+    aprobado: bool,
+) -> None:
+    """Envía una decisión humana y confirma su resultado mediante HTTP."""
+    sesion = st.session_state
+
+    if not _puede_resolver_hitl():
+        sesion["rt_aviso"] = (
+            "error",
+            "No existe una propuesta disponible para resolver.",
         )
         return
+
+    estado = _estado()
+    credenciales = _credenciales_asistente()
+
+    if estado is None or credenciales is None:
+        return
+
     try:
-        with st.spinner("Registrando la decisión en LangGraph..."):
-            resultado = aprobar_plan(
-                st.session_state.rt_thread_id,
-                aprobado,
-                approval_id=approval_id,
-            )
-    except (ValueError, RuntimeError, OSError) as exc:
-        st.session_state.rt_aviso = ("error", str(exc))
-        return
-    except Exception:
-        st.session_state.rt_aviso = (
-            "error", "No se pudo confirmar la decisión en el servidor."
+        solicitud = ApproveIn(
+            thread_id=estado.thread_id,
+            approval_id=estado.approval_id,
+            aprobado=aprobado,
+        )
+
+    except ValueError:
+        sesion["rt_aviso"] = (
+            "error",
+            "La decisión no cumple el contrato esperado.",
         )
         return
 
-    st.session_state.rt_estado = resultado
-    if resultado.get("error"):
-        st.session_state.rt_aviso = ("error", resultado["error"])
+    sesion["rt_peticion_en_curso"] = True
+
+    try:
+        resultado = cliente.approve(solicitud, **credenciales)
+
+        if (
+            resultado.thread_id != solicitud.thread_id
+            or resultado.plan_aprobado is not aprobado
+            or resultado.pendiente_hitl
+            or resultado.approval_id is not None
+            or resultado.done is not aprobado
+            or resultado.turnos_consumidos
+            != estado.turnos_consumidos
+        ):
+            raise RespuestaIncompatible(200)
+
+    except ErrorCliente as error:
+        _gestionar_error_operativo(error)
         return
 
-    for registro in reversed(st.session_state.rt_mensajes):
-        if registro["rol"] == "assistant" and registro["decision"] is None:
-            registro["decision"] = (
-                "aprobado" if aprobado else "rechazado"
-            )
-            break
+    finally:
+        sesion["rt_peticion_en_curso"] = False
 
-    if aprobado:
-        st.session_state.rt_aviso = (
+    _actualizar_estado(resultado)
+
+    _registrar_decision(solicitud.approval_id, resultado)
+
+    if resultado.plan_aprobado:
+        sesion["rt_aviso"] = (
             "success",
-            "Plan aprobado y conversación finalizada. La aprobación "
-            "no ejecuta comprobaciones adicionales ni acciones físicas.",
+            "Plan aprobado y conversación finalizada. "
+            "La aprobación no ejecuta acciones físicas.",
         )
+
+    elif resultado.turnos_consumidos >= MAX_TURNS_DEFAULT:
+        sesion["rt_aviso"] = (
+            "info",
+            "Plan rechazado. Se ha alcanzado el límite de "
+            "turnos. Inicia una nueva conversación.",
+        )
+
     else:
-        st.session_state.rt_aviso = (
-            "info", "Plan rechazado. Puedes reformular en el mismo hilo."
+        sesion["rt_aviso"] = (
+            "info",
+            "Plan rechazado. Puedes reformular tu consulta.",
         )
+
 
 
 # =========================================================
@@ -1451,13 +1544,20 @@ def _mostrar_chat() -> None:
                     for limitacion in registro["limitaciones"]:
                         st.write(f"• {limitacion}")
 
+            decision = registro["decision"]
+
             if registro["plan"]:
-                st.markdown("**Plan sujeto a revisión humana**")
+                titulos = {
+                    "aprobado": "Plan aprobado",
+                    "rechazado": "Propuesta rechazada",
+                }
+
+                titulo = titulos.get(decision, "Plan sujeto a revisión humana")
+
+                st.markdown(f"**{titulo}**")
 
                 for numero, paso in enumerate(registro["plan"], start=1):
                     st.write(f"{numero}. {paso}")
-
-            decision = registro["decision"]
 
             if decision == "aprobado":
                 st.success("Plan aprobado; conversación finalizada.")
@@ -1465,8 +1565,18 @@ def _mostrar_chat() -> None:
             elif decision == "rechazado":
                 st.warning("Plan rechazado.")
 
+                if registro.get("respuesta_decision"):
+                    st.markdown(
+                        registro["respuesta_decision"],
+                        unsafe_allow_html=False,
+                    )
+
             elif registro["approval_id"] is not None:
-                st.caption("Propuesta sujeta a decisión humana.")
+                if _puede_resolver_hitl():
+                    st.caption("Propuesta sujeta a decisión humana.")
+
+                else:
+                    st.caption("Propuesta sin resolución confirmada.")
 
             if registro["fuentes"]:
                 _mostrar_fuentes(registro["fuentes"])
@@ -1630,6 +1740,39 @@ def _dibujar_sidebar() -> Any:
             "del servidor (MemorySaver)."
         )
     return archivo
+
+
+def _dibujar_hitl(cliente: ApiClient) -> None:
+    """Presenta las decisiones disponibles para la propuesta activa."""
+    if not _puede_resolver_hitl():
+        return
+
+    st.markdown("### Revisión humana del plan")
+
+    st.info(
+        "Aprobar registra la aceptación y finaliza el hilo. "
+        "No ejecuta acciones externas. Rechazar permite "
+        "reformular si quedan turnos disponibles."
+    )
+
+    aceptar, rechazar = st.columns(2)
+
+    if aceptar.button(
+        "Aprobar plan",
+        type="primary",
+        use_container_width=True,
+        key="rt_aprobar",
+    ):
+        _resolver_hitl(cliente, True)
+        st.rerun()
+
+    if rechazar.button(
+        "Rechazar plan",
+        use_container_width=True,
+        key="rt_rechazar",
+    ):
+        _resolver_hitl(cliente, False)
+        st.rerun()
 
 
 def main() -> None:

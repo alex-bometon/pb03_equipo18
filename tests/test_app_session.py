@@ -16,15 +16,16 @@ from api.schemas import (
     ApiKeyCreatedOut,
     ApiKeyCreateIn,
     ApiKeyOut,
-    ErrorOut,
-    LoginOut,
-    UserOut,
+    ApproveIn,
     AskIn,
     AskOut,
-    UbicacionIn,
+    ErrorOut,
     FuenteOut,
     GeografiaOut,
+    LoginOut,
     PuntoLimpioOut,
+    UbicacionIn,
+    UserOut,
 )
 from api_client import ApiClient, ErrorTransporte
 from config import MAX_TURNS_DEFAULT
@@ -1874,3 +1875,384 @@ def test_diagnostico_publico(
     assert "tool_calls_turno" not in datos
     assert "api_key" not in datos
     assert "session_token" not in datos
+
+
+
+# =========================================================
+# SUPERVISIÓN HUMANA — HITL
+# =========================================================
+
+
+@pytest.fixture
+def hitl_pendiente(cuenta_anonima, propuesta):
+    """Establece una propuesta operativa pendiente de decisión."""
+    app._actualizar_estado(propuesta)
+    app._registrar_respuesta(propuesta)
+
+    return cuenta_anonima
+
+
+def _resultado_hitl(
+    propuesta: AskOut,
+    aprobado: bool,
+) -> AskOut:
+    """Construye una respuesta válida de resolución de HITL."""
+    datos = propuesta.model_dump(mode="json")
+
+    datos.update({
+        "plan_aprobado": aprobado,
+        "pendiente_hitl": False,
+        "approval_id": None,
+        "done": aprobado,
+    })
+
+    if not aprobado:
+        datos.update({
+            "respuesta": (
+                "Plan rechazado. Puedes reformular tu consulta."
+            ),
+            "plan": [],
+            "fuentes": [],
+            "geografia": [],
+            "abstencion": True,
+            "estado_evidencia": "insuficiente",
+        })
+
+    return AskOut.model_validate(datos)
+
+
+
+def test_hitl_disponible(hitl_pendiente):
+    assert app._puede_resolver_hitl() is True
+
+
+def test_hitl_sin_propuesta(cuenta_anonima):
+    assert app._puede_resolver_hitl() is False
+
+
+@pytest.mark.parametrize(
+    "variable, valor",
+    [
+        ("rt_peticion_en_curso", True),
+        ("rt_hilo_disponible", False),
+        ("rt_api_key", None),
+        ("rt_thread_id", None),
+        (
+            "rt_thread_id",
+            "550e8400-e29b-41d4-a716-446655440099",
+        ),
+    ],
+)
+def test_hitl_bloqueado(
+    hitl_pendiente,
+    cliente,
+    variable,
+    valor,
+):
+    hitl_pendiente[variable] = valor
+
+    assert app._puede_resolver_hitl() is False
+
+    app._resolver_hitl(cliente, True)
+
+    cliente.approve.assert_not_called()
+
+
+def test_hitl_disponible_ultimo_turno(
+    hitl_pendiente,
+    propuesta,
+):
+    propuesta_final = propuesta.model_copy(
+        update={
+            "turnos_consumidos": MAX_TURNS_DEFAULT,
+        }
+    )
+
+    app._actualizar_estado(propuesta_final)
+
+    assert app._puede_resolver_hitl() is True
+    assert app._motivo_bloqueo_consulta() is not None
+
+
+
+@pytest.mark.parametrize("aprobado", [True, False])
+def test_resolver_hitl(
+    hitl_pendiente,
+    cliente,
+    propuesta,
+    aprobado,
+):
+    resultado = _resultado_hitl(
+        propuesta,
+        aprobado,
+    )
+
+    cliente.approve.return_value = resultado
+
+    app._resolver_hitl(cliente, aprobado)
+
+    cliente.approve.assert_called_once_with(
+        ApproveIn(
+            thread_id=THREAD_ID,
+            approval_id=APPROVAL_ID,
+            aprobado=aprobado,
+        ),
+        api_key="clave-free-ficticia",
+    )
+
+    assert hitl_pendiente["rt_estado"] == resultado
+    assert hitl_pendiente["rt_thread_id"] == THREAD_ID
+    assert hitl_pendiente["rt_peticion_en_curso"] is False
+    assert hitl_pendiente["rt_hilo_disponible"] is True
+
+    assert resultado.turnos_consumidos == 1
+    assert app._puede_resolver_hitl() is False
+
+    registro = hitl_pendiente["rt_mensajes"][0]
+
+    assert registro["plan"] == propuesta.plan
+
+    if aprobado:
+        assert registro["decision"] == "aprobado"
+        assert app._motivo_bloqueo_consulta() is not None
+
+    else:
+        assert registro["decision"] == "rechazado"
+        assert registro["respuesta_decision"] == (
+            resultado.respuesta
+        )
+        assert app._motivo_bloqueo_consulta() is None
+
+
+def test_resolver_hitl_cuenta_autenticada(
+    cuenta_con_clave,
+    cliente,
+    propuesta,
+    clave_registrada,
+):
+    app._actualizar_estado(propuesta)
+    app._registrar_respuesta(propuesta)
+
+    cliente.approve.return_value = _resultado_hitl(
+        propuesta,
+        True,
+    )
+
+    app._resolver_hitl(cliente, True)
+
+    cliente.approve.assert_called_once_with(
+        ApproveIn(
+            thread_id=THREAD_ID,
+            approval_id=APPROVAL_ID,
+            aprobado=True,
+        ),
+        session_token="token-ficticio",
+        api_key_id=clave_registrada.id,
+    )
+
+
+def test_rechazar_ultimo_turno(
+    hitl_pendiente,
+    cliente,
+    propuesta,
+):
+    propuesta_final = propuesta.model_copy(
+        update={
+            "turnos_consumidos": MAX_TURNS_DEFAULT,
+        }
+    )
+
+    app._actualizar_estado(propuesta_final)
+
+    cliente.approve.return_value = _resultado_hitl(
+        propuesta_final,
+        False,
+    )
+
+    app._resolver_hitl(cliente, False)
+
+    assert app._puede_resolver_hitl() is False
+    assert app._motivo_bloqueo_consulta() is not None
+
+    assert "límite" in hitl_pendiente["rt_aviso"][1]
+
+
+def test_hitl_no_duplica_decision(
+    hitl_pendiente,
+    cliente,
+    propuesta,
+):
+    cliente.approve.return_value = _resultado_hitl(
+        propuesta,
+        True,
+    )
+
+    app._resolver_hitl(cliente, True)
+    app._resolver_hitl(cliente, True)
+
+    cliente.approve.assert_called_once()
+
+
+
+def test_reformular_despues_rechazo(
+    hitl_pendiente,
+    cliente,
+    propuesta,
+):
+    cliente.approve.return_value = _resultado_hitl(
+        propuesta,
+        False,
+    )
+
+    app._resolver_hitl(cliente, False)
+
+    nueva_propuesta = propuesta.model_copy(update={
+        "turnos_consumidos": 2,
+        "approval_id": (
+            "550e8400-e29b-41d4-a716-446655440022"
+        ),
+    })
+
+    cliente.ask.return_value = nueva_propuesta
+
+    app._consultar(
+        cliente,
+        "Reformulo mi consulta sobre las pilas.",
+    )
+
+    solicitud = cliente.ask.call_args.args[0]
+
+    assert solicitud.thread_id == THREAD_ID
+    assert solicitud.auto_aprobar is False
+    assert hitl_pendiente["rt_estado"] == nueva_propuesta
+
+    assert app._puede_resolver_hitl() is True
+
+    registros = hitl_pendiente["rt_mensajes"]
+
+    assert registros[0]["decision"] == "rechazado"
+    assert registros[-1]["decision"] is None
+    assert registros[-1]["approval_id"] == (
+        nueva_propuesta.approval_id
+    )
+
+
+
+@pytest.mark.parametrize(
+    "status_code, codigo, disponible",
+    [
+        (409, ErrorCode.STALE_APPROVAL, False),
+        (409, ErrorCode.NO_PENDING_APPROVAL, False),
+        (409, ErrorCode.THREAD_STATE_LOST, False),
+        (409, ErrorCode.THREAD_BUSY, False),
+        (504, ErrorCode.AGENT_TIMEOUT, False),
+        (429, ErrorCode.RATE_LIMIT_EXCEEDED, True),
+        (503, ErrorCode.SERVER_BUSY, True),
+    ],
+)
+def test_hitl_error_http(
+    hitl_pendiente,
+    cliente,
+    propuesta,
+    status_code,
+    codigo,
+    disponible,
+):
+    cliente.approve.side_effect = ErrorHTTP(
+        status_code,
+        ErrorOut(
+            code=codigo,
+            message="Error de prueba.",
+            request_id=(
+                "550e8400-e29b-41d4-a716-446655440010"
+            ),
+        ),
+    )
+
+    app._resolver_hitl(cliente, True)
+
+    assert hitl_pendiente["rt_estado"] == propuesta
+    assert hitl_pendiente["rt_hilo_disponible"] is disponible
+    assert hitl_pendiente["rt_peticion_en_curso"] is False
+    assert hitl_pendiente["rt_mensajes"][0]["decision"] is None
+
+    assert app._puede_resolver_hitl() is disponible
+
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ErrorTransporte(timeout=True),
+        ErrorTransporte(),
+        RespuestaIncompatible(200),
+    ],
+)
+def test_hitl_resultado_incierto(
+    hitl_pendiente,
+    cliente,
+    propuesta,
+    error,
+):
+    cliente.approve.side_effect = error
+
+    app._resolver_hitl(cliente, True)
+
+    assert hitl_pendiente["rt_estado"] == propuesta
+    assert hitl_pendiente["rt_hilo_disponible"] is False
+    assert hitl_pendiente["rt_peticion_en_curso"] is False
+    assert hitl_pendiente["rt_mensajes"][0]["decision"] is None
+
+    assert app._puede_resolver_hitl() is False
+
+    app._resolver_hitl(cliente, True)
+
+    cliente.approve.assert_called_once()
+
+
+
+@pytest.mark.parametrize(
+    "cambio",
+    [
+        {
+            "thread_id": (
+                "550e8400-e29b-41d4-a716-446655440099"
+            ),
+        },
+        {"turnos_consumidos": 2},
+    ],
+)
+def test_hitl_respuesta_incompatible(
+    hitl_pendiente,
+    cliente,
+    propuesta,
+    cambio,
+):
+    resultado = _resultado_hitl(propuesta, True)
+
+    cliente.approve.return_value = resultado.model_copy(
+        update=cambio,
+    )
+
+    app._resolver_hitl(cliente, True)
+
+    assert hitl_pendiente["rt_estado"] == propuesta
+    assert hitl_pendiente["rt_hilo_disponible"] is False
+    assert hitl_pendiente["rt_mensajes"][0]["decision"] is None
+
+
+def test_hitl_decision_contraria(
+    hitl_pendiente,
+    cliente,
+    propuesta,
+):
+    cliente.approve.return_value = _resultado_hitl(
+        propuesta,
+        False,
+    )
+
+    app._resolver_hitl(cliente, True)
+
+    assert hitl_pendiente["rt_estado"] == propuesta
+    assert hitl_pendiente["rt_hilo_disponible"] is False
+    assert hitl_pendiente["rt_mensajes"][0]["decision"] is None
