@@ -83,3 +83,38 @@ Los tres escenarios de fallo exigidos por el PB03 se han reproducido
 satisfactoriamente.
 
 La configuración de producción no ha sido modificada.
+
+## Pérdida de checkpoints tras reinicio
+
+Se ha reiniciado el backend local manteniendo PostgreSQL.
+
+Al intentar continuar una conversación anterior al reinicio, el backend ha devuelto:
+
+- Endpoint: POST /ask.
+- HTTP: 409 Conflict.
+- Código: THREAD_STATE_LOST.
+- Request ID: e582e60b-652a-4a0e-b9fc-5f70e9775376.
+
+El backend detecta la ausencia del checkpoint y rechaza la continuación de la conversación de forma controlada.
+
+No se reconstruye artificialmente el estado operativo del agente ni se permite continuar un hilo inconsistente.
+
+## Regresión definitiva
+
+Fecha: 29/11/2026.
+
+Comando:
+
+`python -m pytest tests/ -q --tb=short -ra --durations=10`
+
+Resultado:
+
+`2437 passed in 19.92s`
+
+Comprobaciones complementarias:
+
+- git diff --check: sin incidencias.
+- pip check: sin incompatibilidades.
+- Pruebas fallidas: 0.
+
+La regresión completa del producto ha finalizado correctamente.

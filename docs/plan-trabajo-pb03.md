@@ -382,9 +382,9 @@ El backend dispone de 29 operaciones HTTP tras incorporar GET /auth/api-key.
 
 **Dependencias:** fases anteriores.
 
-- [ ] Ejecutar la regresión final.
+- [x] Ejecutar la regresión final.
 - [x] Comprobar persistencia después de reiniciar el backend.
-- [ ] Comprobar el tratamiento de checkpoints perdidos.
+- [x] Comprobar el tratamiento de checkpoints perdidos.
 - [x] Documentar el procedimiento de rollback.
 - [x] Validar los tres escenarios de fallo académicos.
 - [x] Registrar las mediciones de recursos disponibles.
