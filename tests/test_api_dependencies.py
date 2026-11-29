@@ -4626,6 +4626,7 @@ def test_historial_http_real(
     cliente_historial_real: TestClient,
     thread_data: dict[str, str],
     modalidad: str,
+    clean_db: Engine,
 ) -> None:
     """Comprueba listado, detalle y mensajes en las rutas reales."""
     thread_id = thread_data["thread_user"]
@@ -4683,6 +4684,20 @@ def test_historial_http_real(
             "created_at",
         }
 
+    with Session(clean_db) as session:
+        clave = db.get_api_key_by_id(
+            session,
+            UUID(api_key_id),
+        )
+
+        assert clave is not None
+
+        if modalidad == "clave":
+            assert clave.last_used_at is not None
+
+        else:
+            assert clave.last_used_at is None
+
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
@@ -4699,6 +4714,7 @@ def test_historial_http_real_rechazado(
     thread_data: dict[str, str],
     caso: str,
     codigo: ErrorCode,
+    clean_db: Engine,
 ) -> None:
     """Comprueba los errores de autorización y validación reales."""
     headers = {
@@ -4730,3 +4746,9 @@ def test_historial_http_real_rechazado(
     )
 
     assert_error(respuesta, codigo)
+
+    with Session(clean_db) as session:
+        assert all(
+            clave.last_used_at is None
+            for clave in db.list_api_keys(session)
+        )

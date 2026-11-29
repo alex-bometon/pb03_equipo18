@@ -352,7 +352,9 @@ Los mensajes anteriormente confirmados permanecerán disponibles.
 
 El worker del asistente podrá crear la fila conversation antes de iniciar LangGraph, pero no realizará la escritura definitiva de sus mensajes.
 
-La persistencia de mensajes corresponderá al coordinador del servicio después de obtener un resultado válido y dentro del presupuesto de ejecución.
+La persistencia de mensajes corresponderá al coordinador del servicio después de aceptar un resultado válido cuya ejecución haya finalizado dentro del presupuesto temporal.
+
+La persistencia definitiva estará sometida a los controles SQL independientes establecidos en la especificación 15.
 
 Una vez comunicado el timeout, ningún resultado tardío podrá iniciar una nueva persistencia de mensajes.
 

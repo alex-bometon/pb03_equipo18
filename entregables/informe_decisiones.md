@@ -144,6 +144,51 @@ El identificador será interno hasta confirmar la creación de la conversación 
 
 Esta decisión mantiene la separación entre identidad operativa, persistencia relacional y checkpoint de LangGraph.
 
+## Integración de servicios y endpoints — Fase 08
+
+La integración HTTP se ha realizado sobre el núcleo multiagente existente, conservando su independencia respecto a FastAPI y PostgreSQL.
+
+### Decisiones de implementación
+
+| Componente | Decisión |
+|---|---|
+| Arquitectura HTTP | FastAPI como capa de exposición del producto. |
+| Coordinación | Separación entre endpoints, dependencias y servicios. |
+| Autorización | Comprobación inicial y revalidación antes de la persistencia definitiva. |
+| Admisión | Exclusión por conversación y capacidad global limitada. |
+| Ejecución | Un executor compartido y un Future por ejecución admitida. |
+| HITL | Resolución manual o automática de propuestas identificadas mediante UUID. |
+| Persistencia | Escritura atómica de los mensajes correspondientes a turnos resueltos. |
+| Checkpoints | MemorySaver como fuente de autoridad del estado operativo. |
+| Multimodalidad | Adaptación técnica previa e identificación visual dentro del presupuesto temporal. |
+| Historial | Acceso restringido según rol, propiedad y modalidad de autenticación. |
+| Credenciales | Entrega del secreto original únicamente durante su emisión. |
+| Administración | Desactivación, reactivación y eliminación lógica de recursos. |
+| Último uso | Actualización de last_used_at tras superar los controles de autorización y admisión correspondientes. |
+| Health check | Comprobación de configuración, PostgreSQL y colección vectorial sin invocar proveedores externos. |
+| Ciclo de vida | Inicialización y liberación coordinada de recursos mediante lifespan. |
+| OpenAPI | Documentación de operaciones, esquemas de seguridad y contratos públicos. |
+
+### Consistencia y recuperación
+
+La persistencia definitiva de mensajes se realiza después de aceptar un resultado cuya ejecución haya finalizado dentro del presupuesto temporal.
+
+PostgreSQL y MemorySaver mantienen responsabilidades independientes. No se presupone una transacción distribuida entre ambos sistemas.
+
+Ante modificaciones inciertas del checkpoint, se invalida conservadoramente el estado operativo. Los resultados tardíos no se aceptan como respuestas satisfactorias.
+
+El registro de last_used_at se realiza mediante una transacción independiente de la persistencia definitiva de mensajes. Una ejecución admitida puede actualizar dicho campo aunque posteriormente falle o agote su presupuesto temporal.
+
+### Resultado de validación
+
+La regresión completa ha superado 2121 pruebas en 16,44 segundos.
+
+Se han implementado las 28 operaciones HTTP recogidas en los contratos del producto.
+
+Las limitaciones técnicas identificadas se documentan en las evidencias de la fase 08.
+
+La siguiente fase adaptará Streamlit para utilizar exclusivamente la API REST como mecanismo de comunicación con el backend.
+
 ## Material de consulta
 
 - [README](../README.md): entrada al proyecto e instalación.

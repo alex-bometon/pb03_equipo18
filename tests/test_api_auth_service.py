@@ -4225,6 +4225,8 @@ def test_admin_http_api_keys(
     cliente_cuenta: TestClient,
     headers_admin_http: dict[str, str],
     registered_user: UserOut,
+    clean_db: Engine,
+    admin_context: AuthContext,
 ) -> None:
     """Comprueba el ciclo administrativo de una credencial."""
     headers = headers_admin_http
@@ -4308,6 +4310,23 @@ def test_admin_http_api_keys(
 
     assert reactivacion.status_code == 409
     assert reactivacion.json()["code"] == "API_KEY_DELETED"
+
+    with Session(clean_db) as session:
+        administrador = db.get_api_key_by_id(
+            session,
+            admin_context.api_key_id,
+        )
+
+        administrada = db.get_api_key_by_id(
+            session,
+            clave.id,
+        )
+
+        assert administrador is not None
+        assert administrada is not None
+
+        assert administrador.last_used_at is not None
+        assert administrada.last_used_at is None
 
 
 @pytest.mark.integration

@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.engine import Engine
 from sqlmodel import Session
+from starlette.datastructures import State
 
 from api.auth_service import (
     bootstrap_admin_api_key,
@@ -122,6 +123,7 @@ from src.db import (
     ensure_schema,
 )
 from src.enums import ApiKeyRole
+from src.graph import get_app
 from src.observability import configurar_logs_externos
 from src.retrieve import comprobar_coleccion
 
@@ -129,19 +131,18 @@ from src.retrieve import comprobar_coleccion
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Gestiona el ciclo de vida del backend."""
+    app.state = State()
+
     settings = load_settings()
-    app.state.settings = settings
+    missing = settings.missing_required_settings()
 
-    if settings.DATABASE_URL is None:
-        raise RuntimeError("DATABASE_URL no está configurada.")
+    if missing:
+        fields = ", ".join(missing)
 
-    missing_admin = settings.missing_admin_settings()
+        raise RuntimeError(
+            f"Configuración imprescindible incompleta: {fields}"
+        )
 
-    if missing_admin:
-        fields = ", ".join(missing_admin)
-
-        raise RuntimeError(f"Configuración administrativa incompleta: {fields}")
-    
     configure_http_logging(settings.LOG_LEVEL)
     configurar_logs_externos()
 
@@ -149,6 +150,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     ejecutor = None
 
     try:
+        app.state.settings = settings
+
         try:
             engine = create_db_engine(
                 settings.DATABASE_URL.get_secret_value(),
@@ -164,7 +167,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ensure_schema(engine)
 
         except Exception:
-            raise RuntimeError("No se ha podido inicializar PostgreSQL.") from None
+            raise RuntimeError(
+                "No se ha podido inicializar PostgreSQL."
+            ) from None
 
         app.state.engine = engine
 
@@ -174,6 +179,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             raise RuntimeError(
                 "No se ha podido aprovisionar la administración."
+            ) from None
+
+        try:
+            comprobar_coleccion()
+
+        except Exception:
+            raise RuntimeError(
+                "No se ha podido inicializar ChromaDB."
+            ) from None
+
+        try:
+            get_app.cache_clear()
+            get_app()
+
+        except Exception:
+            raise RuntimeError(
+                "No se ha podido inicializar LangGraph."
             ) from None
 
         try:
@@ -191,8 +213,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             raise RuntimeError(
                 "No se ha podido inicializar la seguridad."
             ) from None
-        
-        app.state.admision = ControlAdmision(settings.AGENT_MAX_WORKERS)
+
+        app.state.admision = ControlAdmision(
+            settings.AGENT_MAX_WORKERS,
+        )
 
         ejecutor = EjecutorAsistente(
             settings,
@@ -210,9 +234,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await run_in_threadpool(ejecutor.cerrar)
 
         finally:
-            if engine is not None:
-                engine.dispose()
+            try:
+                if engine is not None:
+                    engine.dispose()
 
+            finally:
+                get_app.cache_clear()
+                app.state = State()
 
 app = FastAPI(
     title="ReciclaTÍA API",
