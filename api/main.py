@@ -33,6 +33,7 @@ from api.auth_service import (
 )
 from api.config import ApiSettings, load_settings
 from api.dependencies import (
+    autorizacion_final,
     convertir_consulta_multimodal,
     coordinar_consulta_multimodal,
     coordinar_consulta_textual,
@@ -40,6 +41,7 @@ from api.dependencies import (
     finalizar_resultado,
     get_admision,
     get_current_user,
+    get_current_api_key,
     get_dummy_password_hash,
     get_ejecutor,
     get_engine,
@@ -756,6 +758,22 @@ ERRORES_REGISTRO = (
     ErrorCode.EMAIL_ALREADY_EXISTS,
 )
 
+ERRORES_IDENTIDAD_API_KEY = (
+    ErrorCode.API_KEY_REQUIRED,
+    ErrorCode.INVALID_API_KEY,
+    ErrorCode.INVALID_SESSION,
+    ErrorCode.SESSION_EXPIRED,
+    ErrorCode.API_KEY_INACTIVE,
+    ErrorCode.USER_INACTIVE,
+    ErrorCode.INSUFFICIENT_PERMISSIONS,
+    ErrorCode.AMBIGUOUS_CREDENTIALS,
+    ErrorCode.VALIDATION_ERROR,
+    ErrorCode.RATE_LIMIT_EXCEEDED,
+    ErrorCode.INTERNAL_SERVER_ERROR,
+    ErrorCode.SERVICE_UNAVAILABLE,
+    ErrorCode.SERVICE_NOT_CONFIGURED,
+)
+
 TokenSesion = Annotated[str, Depends(get_session_token)]
 
 LimitadorHTTP = Annotated[
@@ -851,6 +869,37 @@ def me(
 ) -> UserOut:
     """Recupera el perfil del usuario autenticado."""
     return get_user_profile(engine, store, token)
+
+
+
+@app.get(
+    "/auth/api-key",
+    response_model=ApiKeyOut,
+    responses=build_error_responses(*ERRORES_IDENTIDAD_API_KEY),
+    tags=["Cuenta"],
+)
+def get_api_key_identity(
+    request: Request,
+    response: Response,
+    contexto: Annotated[AuthContext, Depends(get_current_api_key)],
+    session: SesionSQL,
+    store: Annotated[SessionStore, Depends(get_session_store)],
+) -> ApiKeyOut:
+    """Recupera los metadatos de la credencial original utilizada."""
+    with autorizacion_final(
+        session,
+        request,
+        contexto,
+        store,
+        thread_id=None,
+    ) as api_key:
+        db.update_api_key_last_used(api_key)
+        resultado = to_api_key_out(api_key)
+        session.commit()
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return resultado
 
 
 @app.patch(

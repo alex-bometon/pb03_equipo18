@@ -767,6 +767,7 @@ def test_openapi_operaciones_completas() -> None:
         "/admin/api-keys/{api_key_id}": {
             "get", "patch", "delete",
         },
+        "/auth/api-key": {"get"},
     }
 
     documento = api_main.app.openapi()
@@ -781,7 +782,7 @@ def test_openapi_operaciones_completas() -> None:
     assert sum(
         len(metodos)
         for metodos in operaciones.values()
-    ) == 28
+    ) == 29
 
 
 def test_openapi_seguridad_integral() -> None:
@@ -810,7 +811,10 @@ def test_openapi_seguridad_integral() -> None:
             if ruta in publicas:
                 esperados = set()
 
-            elif ruta.startswith("/admin/"):
+            elif (
+                ruta.startswith("/admin/")
+                or ruta == "/auth/api-key"
+            ):
                 esperados = {"ApiKeyAuth"}
 
             elif (
