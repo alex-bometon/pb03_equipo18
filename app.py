@@ -11,7 +11,8 @@ from io import BytesIO
 from math import isfinite
 from pathlib import Path
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
+from PIL import Image, UnidentifiedImageError
 
 import pandas as pd
 import streamlit as st
@@ -19,14 +20,10 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
 from config import (
-    ASSETS_DIR,
     GEO_MAX_LATITUDE,
     GEO_MAX_LONGITUDE,
     GEO_MIN_LATITUDE,
     GEO_MIN_LONGITUDE,
-    IMAGE_ALLOWED_FORMATS,
-    IMAGE_MAX_BYTES,
-    IMAGE_MAX_PIXELS,
     MAX_STEPS_DEFAULT,
     MAX_STEPS_LIMIT,
     MAX_TURNS_DEFAULT,
@@ -44,13 +41,15 @@ from api.schemas import (
     ApiKeyCreatedOut,
     ApiKeyCreateIn,
     ApiKeyOut,
+    AskIn,
     AskOut,
     LoginIn,
     PasswordChangeIn,
     RegisterIn,
+    UbicacionIn,
     UserOut,
 )
-from src.agent import aprobar_plan, nuevo_thread_id, procesar_turno
+from src.agent import aprobar_plan
 from src.state import EstadoProducto, crear_estado_producto
 from src.enums import ApiKeyRole
 
@@ -549,6 +548,88 @@ def _gestionar_error_acceso(error: ErrorCliente) -> None:
     st.error(mensaje)
 
 
+def _gestionar_error_operativo(error: ErrorCliente) -> None:
+    """Protege el contexto ante errores de ejecución del asistente."""
+    sesion = st.session_state
+    mensaje = _mensaje_error_cliente(error)
+
+    if isinstance(error, ErrorHTTP):
+        codigo = error.error.code
+        modo = sesion["rt_modo_acceso"]
+
+        if codigo in {
+            ErrorCode.INVALID_SESSION,
+            ErrorCode.SESSION_EXPIRED,
+            ErrorCode.USER_INACTIVE,
+        }:
+            _limpiar_autenticacion()
+
+        elif (
+            modo in {"anonimo", "original"}
+            and codigo in {
+                ErrorCode.INVALID_API_KEY,
+                ErrorCode.API_KEY_REQUIRED,
+                ErrorCode.API_KEY_INACTIVE,
+            }
+        ):
+            _limpiar_autenticacion()
+
+        elif (
+            modo == "sesion"
+            and codigo == ErrorCode.API_KEY_INACTIVE
+        ):
+            claves = [
+                clave.model_copy(update={"is_active": False})
+                if clave.id == sesion["rt_api_key_id"]
+                else clave
+                for clave in sesion["rt_api_keys"]
+            ]
+
+            _guardar_claves(claves)
+
+        elif (
+            modo == "sesion"
+            and codigo == ErrorCode.API_KEY_NOT_FOUND
+        ):
+            claves = [
+                clave
+                for clave in sesion["rt_api_keys"]
+                if clave.id != sesion["rt_api_key_id"]
+            ]
+
+            _guardar_claves(claves)
+
+        elif codigo in {
+            ErrorCode.THREAD_NOT_FOUND,
+            ErrorCode.THREAD_STATE_LOST,
+            ErrorCode.THREAD_BUSY,
+            ErrorCode.THREAD_CLOSED,
+            ErrorCode.TURN_LIMIT_REACHED,
+            ErrorCode.PENDING_APPROVAL,
+            ErrorCode.NO_PENDING_APPROVAL,
+            ErrorCode.STALE_APPROVAL,
+        }:
+            sesion["rt_hilo_disponible"] = False
+
+        elif (
+            error.status_code >= 500
+            and codigo != ErrorCode.SERVER_BUSY
+        ):
+            sesion["rt_hilo_disponible"] = False
+
+    elif isinstance(
+        error,
+        (ErrorTransporte, RespuestaIncompatible),
+    ):
+        sesion["rt_hilo_disponible"] = False
+
+        mensaje += (
+            " El estado de la operación no está confirmado. "
+            "Inicia una nueva conversación."
+        )
+
+    sesion["rt_aviso"] = ("error", mensaje)
+
 
 # =========================================================
 # CONTROLES DE AUTENTICACIÓN
@@ -956,21 +1037,55 @@ def _dibujar_autenticacion(cliente: ApiClient) -> None:
 # =========================================================
 
 
-def _ubicacion() -> dict[str, float] | None:
-    """Usa coordenadas solo si el usuario activó expresamente la opción."""
-    if not st.session_state.rt_usar_ubicacion:
+def _motivo_bloqueo_consulta() -> str | None:
+    """Determina si la conversación admite una nueva consulta."""
+    sesion = st.session_state
+    estado = _estado()
+
+    if sesion["rt_peticion_en_curso"]:
+        return "Existe una petición en curso."
+
+    if _credenciales_asistente() is None:
+        return "Necesitas una credencial activa."
+
+    if not sesion["rt_hilo_disponible"]:
+        return "El hilo no está disponible. Inicia otro."
+
+    if estado is not None:
+        if estado.pendiente_hitl:
+            return "Debes resolver primero la aprobación pendiente."
+
+        if estado.done:
+            return "La conversación ha finalizado."
+
+        if estado.turnos_consumidos >= MAX_TURNS_DEFAULT:
+            return "Se ha alcanzado el límite de turnos."
+
+    return None
+
+
+def _permite_imagen() -> bool:
+    """Comprueba la disponibilidad local de consultas multimodales."""
+    return (
+        _credenciales_asistente() is not None
+        and st.session_state["rt_rol"] in {ApiKeyRole.USER, ApiKeyRole.ADMIN}
+    )
+
+
+def _ubicacion() -> UbicacionIn | None:
+    """Construye las coordenadas expresamente autorizadas."""
+    sesion = st.session_state
+
+    if not sesion["rt_usar_ubicacion"]:
         return None
 
-    lat = float(st.session_state.rt_latitud)
-    lon = float(st.session_state.rt_longitud)
-    if not isfinite(lat) or not isfinite(lon):
-        raise ValueError("Las coordenadas deben ser números finitos.")
-    if not (
-            GEO_MIN_LATITUDE <= lat <= GEO_MAX_LATITUDE
-            and GEO_MIN_LONGITUDE <= lon <= GEO_MAX_LONGITUDE
-        ):
-            raise ValueError("Las coordenadas están fuera del rango permitido.")
-    return {"latitud": lat, "longitud": lon}
+    latitud = sesion["rt_latitud"]
+    longitud = sesion["rt_longitud"]
+
+    if latitud is None or longitud is None:
+        raise ValueError("Debes introducir ambas coordenadas.")
+
+    return UbicacionIn(latitud=latitud, longitud=longitud)
 
 
 def _guardar_imagen(archivo: Any) -> Path | None:
@@ -1025,76 +1140,120 @@ def _datos_geograficos(estado: EstadoProducto) -> list[dict[str, Any]]:
     return resultados
 
 
-def _registrar_respuesta(estado: EstadoProducto) -> None:
-    """Guarda una instantánea presentable del turno."""
-    texto = estado.get("respuesta") or ""
-    if not texto and estado.get("error"):
-        texto = "No se ha podido completar esta consulta."
-    st.session_state.rt_mensajes.append({
+def _registrar_respuesta(resultado: AskOut) -> None:
+    """Conserva una instantánea pública del resultado recibido."""
+    datos = resultado.model_dump(mode="json")
+
+    st.session_state["rt_mensajes"].append({
         "rol": "assistant",
-        "texto": texto,
-        "plan": deepcopy(estado.get("plan", [])),
-        "fuentes": deepcopy(estado.get("fuentes", [])),
-        "geografia": _datos_geograficos(estado),
-        "limitaciones": deepcopy(estado.get("limitaciones", [])),
-        "evidencia": estado.get("estado_evidencia"),
-        "abstencion": estado.get("abstencion", False),
-        "motivo": estado.get("motivo"),
-        "error": estado.get("error"),
+        "texto": datos["respuesta"],
+        "plan": datos["plan"],
+        "fuentes": datos["fuentes"],
+        "geografia": datos["geografia"],
+        "limitaciones": datos["limitaciones"],
+        "evidencia": datos["estado_evidencia"],
+        "abstencion": datos["abstencion"],
+        "motivo": datos["motivo"],
+        "error": None,
         "decision": None,
+        "approval_id": datos["approval_id"],
     })
 
 
-def _consultar(mensaje: str, archivo: Any) -> None:
-    """Envía exactamente un turno al agente y limpia el archivo temporal."""
-    estado = _estado()
-    if estado["pendiente_hitl"] or estado["done"]:
-        st.session_state.rt_aviso = (
-            "error", "Resuelve el HITL o inicia una nueva conversación."
-        )
+
+def _consultar(
+    cliente: ApiClient,
+    mensaje: str,
+    archivo: Any = None,
+) -> None:
+    """Envía una consulta textual o multimodal mediante HTTP."""
+    sesion = st.session_state
+    motivo = _motivo_bloqueo_consulta()
+
+    if motivo is not None:
+        sesion["rt_aviso"] = ("error", motivo)
         return
-    if estado["turnos_consumidos"] >= estado["max_turns"]:
-        st.session_state.rt_aviso = (
-            "error", "Se ha alcanzado el máximo de turnos del hilo."
+
+    credenciales = _credenciales_asistente()
+
+    if credenciales is None:
+        return
+
+    if archivo is not None and not _permite_imagen():
+        sesion["rt_aviso"] = (
+            "error",
+            "Tu credencial no permite consultar imágenes.",
         )
         return
 
-    ruta = None
     try:
-        coordenadas = _ubicacion()
-        ruta = _guardar_imagen(archivo)
-        with st.spinner("Analizando la consulta con ReciclaTIA..."):
-            resultado = procesar_turno(
-                estado,
-                mensaje,
-                st.session_state.rt_thread_id,
-                max_steps=st.session_state.rt_max_steps,
-                ubicacion=coordenadas,
-                ruta_imagen=str(ruta) if ruta else None,
-            )
-    except (ValueError, RuntimeError, OSError) as exc:
-        st.session_state.rt_aviso = ("error", str(exc))
-        return
-    except Exception:
-        st.session_state.rt_aviso = (
-            "error", "Fallo inesperado. Consulta la consola del servidor."
+        solicitud = AskIn(
+            pregunta=mensaje.strip(),
+            thread_id=sesion["rt_thread_id"],
+            auto_aprobar=False,
+            ubicacion=_ubicacion(),
+            max_steps=sesion["rt_max_steps"],
+        )
+
+        solicitud.pregunta_validada()
+
+    except ValueError:
+        sesion["rt_aviso"] = (
+            "error",
+            "Comprueba la pregunta y los parámetros de consulta.",
         )
         return
+
+    sesion["rt_peticion_en_curso"] = True
+
+    try:
+        if archivo is None:
+            resultado = cliente.ask(
+                solicitud,
+                **credenciales,
+            )
+
+        else:
+            resultado = cliente.ask_image(
+                solicitud,
+                archivo.name,
+                archivo.getvalue(),
+                archivo.type,
+                **credenciales,
+            )
+
+        if (
+            solicitud.thread_id is not None
+            and resultado.thread_id != solicitud.thread_id
+        ):
+            raise RespuestaIncompatible(200)
+
+        if resultado.plan_aprobado is not None:
+            raise RespuestaIncompatible(200)
+
+    except ErrorCliente as error:
+        _gestionar_error_operativo(error)
+        return
+
     finally:
-        _limpiar_imagen(ruta)
+        sesion["rt_peticion_en_curso"] = False
 
-    st.session_state.rt_estado = resultado
-    st.session_state.rt_mensajes.append({
+        if archivo is not None:
+            sesion["rt_version_imagen"] += 1
+
+    _actualizar_estado(resultado)
+
+    sesion["rt_mensajes"].append({
         "rol": "user",
-        "texto": mensaje,
-        "imagen": archivo.name if archivo is not None else None,
+        "texto": solicitud.pregunta,
+        "imagen": (
+            archivo.name
+            if archivo is not None
+            else None
+        ),
     })
-    _registrar_respuesta(resultado)
-    if archivo is not None:
-        st.session_state.rt_version_imagen += 1
 
-    if resultado.get("error"):
-        st.session_state.rt_aviso = ("error", resultado["error"])
+    _registrar_respuesta(resultado)
 
 
 def _resolver_hitl(aprobado: bool) -> None:

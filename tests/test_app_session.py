@@ -19,8 +19,12 @@ from api.schemas import (
     ErrorOut,
     LoginOut,
     UserOut,
+    AskIn,
+    AskOut,
+    UbicacionIn,
 )
 from api_client import ApiClient, ErrorTransporte
+from config import MAX_TURNS_DEFAULT
 from src.enums import ApiKeyRole
 
 
@@ -1153,3 +1157,441 @@ def test_gestionar_sesion_caducada(
     assert cuenta_autenticada["rt_usuario"] is None
 
     rerun.assert_called_once()
+
+
+
+# =========================================================
+# CONSULTAS TEXTUALES Y MULTIMODALES
+# =========================================================
+
+
+THREAD_ID = "550e8400-e29b-41d4-a716-446655440020"
+APPROVAL_ID = "550e8400-e29b-41d4-a716-446655440021"
+
+
+@pytest.fixture
+def cuenta_anonima(sesion):
+    """Establece una credencial Free disponible."""
+    sesion.update({
+        "rt_modo_acceso": "anonimo",
+        "rt_api_key": "clave-free-ficticia",
+        "rt_rol": ApiKeyRole.FREE,
+    })
+
+    return sesion
+
+
+@pytest.fixture
+def propuesta():
+    """Representa una respuesta válida pendiente de HITL."""
+    return AskOut(
+        thread_id=THREAD_ID,
+        respuesta="Las pilas requieren recogida separada.",
+        plan=[
+            "Separar las pilas.",
+            "Llevarlas a un punto autorizado.",
+        ],
+        plan_aprobado=None,
+        done=False,
+        pendiente_hitl=True,
+        fuentes=[],
+        geografia=[],
+        abstencion=False,
+        motivo=None,
+        estado_evidencia="suficiente",
+        limitaciones=[],
+        turnos_consumidos=1,
+        error=None,
+        approval_id=APPROVAL_ID,
+    )
+
+
+@pytest.fixture
+def archivo_imagen():
+    """Simula un archivo recibido por Streamlit."""
+    archivo = Mock()
+    archivo.name = "residuo.png"
+    archivo.type = "image/png"
+    archivo.getvalue.return_value = b"imagen-ficticia"
+
+    return archivo
+
+
+
+def test_ubicacion_no_autorizada(sesion):
+    sesion["rt_latitud"] = 40.4168
+    sesion["rt_longitud"] = -3.7038
+
+    assert app._ubicacion() is None
+
+
+def test_ubicacion_autorizada(sesion):
+    sesion.update({
+        "rt_usar_ubicacion": True,
+        "rt_latitud": 40.4168,
+        "rt_longitud": -3.7038,
+    })
+
+    assert app._ubicacion() == UbicacionIn(
+        latitud=40.4168,
+        longitud=-3.7038,
+    )
+
+
+@pytest.mark.parametrize(
+    "latitud, longitud",
+    [
+        (None, None),
+        (40.4168, None),
+        (None, -3.7038),
+        (91.0, 0.0),
+        (0.0, 181.0),
+        (float("nan"), 0.0),
+    ],
+)
+def test_ubicacion_invalida(sesion, latitud, longitud):
+    sesion.update({
+        "rt_usar_ubicacion": True,
+        "rt_latitud": latitud,
+        "rt_longitud": longitud,
+    })
+
+    with pytest.raises(ValueError):
+        app._ubicacion()
+
+
+
+def test_consultar_texto(
+    cuenta_anonima,
+    cliente,
+    propuesta,
+):
+    cliente.ask.return_value = propuesta
+
+    app._consultar(
+        cliente,
+        "  ¿Dónde tiro las pilas?  ",
+    )
+
+    cliente.ask.assert_called_once_with(
+        AskIn(
+            pregunta="¿Dónde tiro las pilas?",
+            auto_aprobar=False,
+            max_steps=cuenta_anonima["rt_max_steps"],
+        ),
+        api_key="clave-free-ficticia",
+    )
+
+    cliente.ask_image.assert_not_called()
+
+    assert cuenta_anonima["rt_thread_id"] == THREAD_ID
+    assert cuenta_anonima["rt_estado"] == propuesta
+    assert cuenta_anonima["rt_peticion_en_curso"] is False
+    assert len(cuenta_anonima["rt_mensajes"]) == 2
+
+    respuesta = cuenta_anonima["rt_mensajes"][1]
+
+    assert respuesta["texto"] == propuesta.respuesta
+    assert respuesta["plan"] == propuesta.plan
+    assert respuesta["approval_id"] == APPROVAL_ID
+
+
+def test_consultar_respuesta_previa(
+    cuenta_anonima,
+    cliente,
+):
+    respuesta = AskOut(
+        thread_id=None,
+        respuesta="Describe el material del residuo.",
+        plan=[],
+        plan_aprobado=None,
+        done=False,
+        pendiente_hitl=False,
+        fuentes=[],
+        geografia=[],
+        abstencion=True,
+        motivo=None,
+        estado_evidencia="insuficiente",
+        limitaciones=[],
+        turnos_consumidos=0,
+        error=None,
+        approval_id=None,
+    )
+
+    cliente.ask.return_value = respuesta
+
+    app._consultar(cliente, "¿Dónde tiro esto?")
+
+    assert cuenta_anonima["rt_thread_id"] is None
+    assert cuenta_anonima["rt_estado"] == respuesta
+    assert app._motivo_bloqueo_consulta() is None
+    assert len(cuenta_anonima["rt_mensajes"]) == 2
+
+
+@pytest.mark.parametrize(
+    "pregunta",
+    ["", "   ", "a" * 501],
+)
+def test_consultar_pregunta_invalida(
+    cuenta_anonima,
+    cliente,
+    pregunta,
+):
+    app._consultar(cliente, pregunta)
+
+    cliente.ask.assert_not_called()
+    cliente.ask_image.assert_not_called()
+
+    assert cuenta_anonima["rt_mensajes"] == []
+    assert cuenta_anonima["rt_peticion_en_curso"] is False
+    assert cuenta_anonima["rt_aviso"][0] == "error"
+
+
+def test_consultar_sin_credencial(sesion, cliente):
+    app._consultar(cliente, "¿Dónde tiro las pilas?")
+
+    cliente.ask.assert_not_called()
+    assert sesion["rt_mensajes"] == []
+
+
+@pytest.mark.parametrize(
+    "variable, valor",
+    [
+        ("rt_peticion_en_curso", True),
+        ("rt_hilo_disponible", False),
+    ],
+)
+def test_consultar_hilo_bloqueado(
+    cuenta_anonima,
+    cliente,
+    variable,
+    valor,
+):
+    cuenta_anonima[variable] = valor
+
+    app._consultar(cliente, "Consulta de prueba.")
+
+    cliente.ask.assert_not_called()
+
+
+def test_consultar_hitl_pendiente(
+    cuenta_anonima,
+    cliente,
+    propuesta,
+):
+    app._actualizar_estado(propuesta)
+
+    app._consultar(cliente, "Nueva consulta.")
+
+    cliente.ask.assert_not_called()
+
+
+def test_consultar_hilo_finalizado(
+    cuenta_anonima,
+    cliente,
+    propuesta,
+):
+    finalizada = propuesta.model_copy(update={
+        "pendiente_hitl": False,
+        "done": True,
+        "plan_aprobado": True,
+        "approval_id": None,
+    })
+
+    app._actualizar_estado(finalizada)
+
+    app._consultar(cliente, "Nueva consulta.")
+
+    cliente.ask.assert_not_called()
+
+
+def test_consultar_limite_turnos(
+    cuenta_anonima,
+    cliente,
+    propuesta,
+):
+    agotada = propuesta.model_copy(update={
+        "pendiente_hitl": False,
+        "plan_aprobado": False,
+        "approval_id": None,
+        "plan": [],
+        "turnos_consumidos": MAX_TURNS_DEFAULT,
+    })
+
+    app._actualizar_estado(agotada)
+
+    app._consultar(cliente, "Nueva consulta.")
+
+    cliente.ask.assert_not_called()
+
+
+
+def test_consultar_imagen(
+    cuenta_con_clave,
+    cliente,
+    propuesta,
+    archivo_imagen,
+    clave_registrada,
+):
+    cliente.ask_image.return_value = propuesta
+
+    version = cuenta_con_clave["rt_version_imagen"]
+
+    app._consultar(
+        cliente,
+        "Identifica este residuo.",
+        archivo_imagen,
+    )
+
+    cliente.ask_image.assert_called_once_with(
+        AskIn(
+            pregunta="Identifica este residuo.",
+            auto_aprobar=False,
+            max_steps=cuenta_con_clave["rt_max_steps"],
+        ),
+        "residuo.png",
+        b"imagen-ficticia",
+        "image/png",
+        session_token="token-ficticio",
+        api_key_id=clave_registrada.id,
+    )
+
+    cliente.ask.assert_not_called()
+
+    assert cuenta_con_clave["rt_estado"] == propuesta
+    assert cuenta_con_clave["rt_version_imagen"] == version + 1
+    assert cuenta_con_clave["rt_mensajes"][0]["imagen"] == (
+        "residuo.png"
+    )
+
+
+def test_consultar_imagen_free(
+    cuenta_anonima,
+    cliente,
+    archivo_imagen,
+):
+    app._consultar(
+        cliente,
+        "Identifica este residuo.",
+        archivo_imagen,
+    )
+
+    cliente.ask_image.assert_not_called()
+    cliente.ask.assert_not_called()
+    archivo_imagen.getvalue.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "role, esperado",
+    [
+        (ApiKeyRole.FREE, False),
+        (ApiKeyRole.USER, True),
+        (ApiKeyRole.ADMIN, True),
+    ],
+)
+def test_permisos_imagen(sesion, role, esperado):
+    sesion.update({
+        "rt_modo_acceso": "original",
+        "rt_api_key": "clave-ficticia",
+        "rt_rol": role,
+    })
+
+    assert app._permite_imagen() is esperado
+
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ErrorTransporte(timeout=True),
+        ErrorTransporte(),
+        RespuestaIncompatible(200),
+    ],
+)
+def test_consulta_resultado_incierto(
+    cuenta_anonima,
+    cliente,
+    error,
+):
+    cliente.ask.side_effect = error
+
+    app._consultar(cliente, "Consulta de prueba.")
+
+    assert cuenta_anonima["rt_hilo_disponible"] is False
+    assert cuenta_anonima["rt_peticion_en_curso"] is False
+    assert cuenta_anonima["rt_estado"] is None
+    assert cuenta_anonima["rt_mensajes"] == []
+
+    app._consultar(cliente, "Segundo intento.")
+
+    cliente.ask.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "status_code, codigo, disponible",
+    [
+        (429, ErrorCode.RATE_LIMIT_EXCEEDED, True),
+        (503, ErrorCode.SERVER_BUSY, True),
+        (504, ErrorCode.AGENT_TIMEOUT, False),
+        (500, ErrorCode.INTERNAL_SERVER_ERROR, False),
+        (409, ErrorCode.THREAD_STATE_LOST, False),
+        (409, ErrorCode.THREAD_BUSY, False),
+    ],
+)
+def test_consulta_error_http(
+    cuenta_anonima,
+    cliente,
+    status_code,
+    codigo,
+    disponible,
+):
+    cliente.ask.side_effect = ErrorHTTP(
+        status_code,
+        ErrorOut(
+            code=codigo,
+            message="Error de prueba.",
+            request_id="550e8400-e29b-41d4-a716-446655440010",
+        ),
+    )
+
+    app._consultar(cliente, "Consulta de prueba.")
+
+    assert cuenta_anonima["rt_hilo_disponible"] is disponible
+    assert cuenta_anonima["rt_peticion_en_curso"] is False
+    assert cuenta_anonima["rt_mensajes"] == []
+
+
+def test_consulta_thread_id_incompatible(
+    cuenta_anonima,
+    cliente,
+    propuesta,
+):
+    cuenta_anonima["rt_thread_id"] = (
+        "550e8400-e29b-41d4-a716-446655440099"
+    )
+
+    cliente.ask.return_value = propuesta
+
+    app._consultar(cliente, "Consulta de prueba.")
+
+    assert cuenta_anonima["rt_hilo_disponible"] is False
+    assert cuenta_anonima["rt_estado"] is None
+    assert cuenta_anonima["rt_mensajes"] == []
+
+
+def test_consulta_aprobacion_inesperada(
+    cuenta_anonima,
+    cliente,
+    propuesta,
+):
+    cliente.ask.return_value = propuesta.model_copy(update={
+        "done": True,
+        "pendiente_hitl": False,
+        "plan_aprobado": True,
+        "approval_id": None,
+    })
+
+    app._consultar(cliente, "Consulta de prueba.")
+
+    assert cuenta_anonima["rt_hilo_disponible"] is False
+    assert cuenta_anonima["rt_mensajes"] == []
