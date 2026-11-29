@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 import pandas as pd
 import streamlit as st
 from PIL import Image, UnidentifiedImageError
+from pydantic import ValidationError
 
 from config import (
     ASSETS_DIR,
@@ -31,6 +32,14 @@ from config import (
     MAX_TURNS_DEFAULT,
     MAX_TURNS_LIMIT,
 )
+from api_client import (
+    ApiClient,
+    ErrorCliente,
+    ErrorHTTP,
+    ErrorTransporte,
+    RespuestaIncompatible,
+)
+from api.error_catalog import ERROR_CATALOG, ErrorCode
 from api.schemas import (
     ApiKeyCreatedOut,
     ApiKeyCreateIn,
@@ -41,7 +50,6 @@ from api.schemas import (
     RegisterIn,
     UserOut,
 )
-from api_client import ApiClient
 from src.agent import aprobar_plan, nuevo_thread_id, procesar_turno
 from src.state import EstadoProducto, crear_estado_producto
 from src.enums import ApiKeyRole
@@ -485,6 +493,462 @@ def _credenciales_asistente() -> dict[str, str | UUID] | None:
             }
 
     return None
+
+
+# =========================================================
+# PRESENTACIÓN DE ERRORES
+# =========================================================
+
+
+def _mensaje_error_cliente(error: ErrorCliente) -> str:
+    """Obtiene un mensaje seguro para presentar al consumidor."""
+    if isinstance(error, ErrorHTTP):
+        mensaje = ERROR_CATALOG[error.error.code].message
+
+        if (
+            error.status_code == 429
+            and error.retry_after is not None
+        ):
+            mensaje += f" Espera {error.retry_after} segundos."
+
+        return mensaje
+
+    if isinstance(error, ErrorTransporte):
+        if error.timeout:
+            return (
+                "Se ha agotado el tiempo de espera. "
+                "No se ha podido confirmar el resultado."
+            )
+
+        return "No se ha podido establecer comunicación con la API."
+
+    if isinstance(error, RespuestaIncompatible):
+        return "La respuesta del servicio no es compatible."
+
+    return "Se ha producido un error de comunicación."
+
+def _gestionar_error_acceso(error: ErrorCliente) -> None:
+    """Presenta errores y elimina las sesiones invalidadas."""
+    mensaje = _mensaje_error_cliente(error)
+
+    if (
+        isinstance(error, ErrorHTTP)
+        and st.session_state["rt_modo_acceso"] == "sesion"
+        and error.error.code in {
+            ErrorCode.INVALID_SESSION,
+            ErrorCode.SESSION_EXPIRED,
+            ErrorCode.USER_INACTIVE,
+        }
+    ):
+        _limpiar_autenticacion()
+
+        st.session_state["rt_aviso"] = ("error", mensaje)
+
+        st.rerun()
+
+    st.error(mensaje)
+
+
+
+# =========================================================
+# CONTROLES DE AUTENTICACIÓN
+# =========================================================
+
+
+def _dibujar_acceso(cliente: ApiClient) -> None:
+    """Presenta las modalidades disponibles sin autenticación."""
+    st.markdown("## Acceso al asistente")
+
+    if st.button(
+        "Continuar como anónimo",
+        key="rt_boton_anonimo",
+        type="primary",
+        use_container_width=True,
+    ):
+        try:
+            _continuar_anonimo(cliente)
+
+        except ErrorCliente as error:
+            _gestionar_error_acceso(error)
+
+        else:
+            st.rerun()
+
+    st.caption(
+        "Acceso Free sin registro. "
+        "No incluye imágenes ni historial persistente."
+    )
+
+    with st.expander("Iniciar sesión"):
+        with st.form(
+            "rt_form_login",
+            clear_on_submit=True,
+        ):
+            email = st.text_input("Correo electrónico")
+            password = st.text_input("Contraseña", type="password")
+
+            enviado = st.form_submit_button(
+                "Iniciar sesión",
+                use_container_width=True,
+            )
+
+        if enviado:
+            try:
+                _iniciar_cuenta(cliente, email, password)
+
+            except ValueError:
+                st.error("Comprueba los datos introducidos.")
+
+            except ErrorCliente as error:
+                _gestionar_error_acceso(error)
+
+            else:
+                st.rerun()
+
+    with st.expander("Crear cuenta"):
+        with st.form("rt_form_registro", clear_on_submit=True):
+            email = st.text_input("Correo electrónico")
+            password = st.text_input("Contraseña", type="password")
+            confirmacion = st.text_input("Repetir contraseña", type="password")
+
+            st.caption(
+                "Mínimo 12 caracteres, sin espacios "
+                "y hasta 72 bytes."
+            )
+
+            enviado = st.form_submit_button(
+                "Registrarse",
+                use_container_width=True,
+            )
+
+        if enviado:
+            if password != confirmacion:
+                st.error("Las contraseñas no coinciden.")
+
+            else:
+                try:
+                    _registrar_cuenta(cliente, email, password, confirmacion)
+
+                except ValueError:
+                    st.error("Comprueba el email y la contraseña.")
+
+                except ErrorCliente as error:
+                    _gestionar_error_acceso(error)
+
+                else:
+                    st.success("Cuenta creada. Ya puedes iniciar sesión.")
+
+    with st.expander("Utilizar una API key"):
+        with st.form("rt_form_api_key", clear_on_submit=True):
+            secreto = st.text_input("API key original", type="password")
+
+            enviado = st.form_submit_button(
+                "Acceder",
+                use_container_width=True,
+            )
+
+        if enviado:
+            try:
+                _acceder_api_key(cliente, secreto)
+
+            except ValueError:
+                st.error("Comprueba la API key introducida.")
+
+            except ErrorCliente as error:
+                _gestionar_error_acceso(error)
+
+            else:
+                st.rerun()
+
+
+def _etiqueta_clave(clave: ApiKeyOut) -> str:
+    """Genera una etiqueta pública para seleccionar una clave."""
+    estado = "Activa" if clave.is_active else "Inactiva"
+
+    return (
+        f"{clave.role.value.upper()} · "
+        f"{estado} · {str(clave.id)[:8]}"
+    )
+
+
+def _dibujar_gestion_claves(cliente: ApiClient) -> None:
+    """Presenta la gestión de credenciales de una cuenta."""
+    st.markdown("### Mis API keys")
+
+    if st.button(
+        "Actualizar claves",
+        key="rt_actualizar_claves",
+        use_container_width=True,
+    ):
+        try:
+            _actualizar_claves(cliente)
+
+        except ErrorCliente as error:
+            _gestionar_error_acceso(error)
+
+    with st.expander("Generar API key"):
+        with st.form("rt_form_emitir_clave"):
+            role = st.selectbox(
+                "Tipo de API key",
+                options=[ApiKeyRole.FREE, ApiKeyRole.USER],
+                format_func=lambda valor: valor.value.upper(),
+            )
+
+            st.caption("La emisión de claves User está sujeta a autorización.")
+
+            enviado = st.form_submit_button(
+                "Generar clave",
+                use_container_width=True,
+            )
+
+        if enviado:
+            try:
+                resultado = _emitir_clave(cliente, role)
+
+            except ErrorCliente as error:
+                _gestionar_error_acceso(error)
+
+                if (
+                    isinstance(
+                        error,
+                        (ErrorTransporte, RespuestaIncompatible),
+                    )
+                    or (
+                        isinstance(error, ErrorHTTP)
+                        and error.status_code >= 500
+                    )
+                ):
+                    st.warning(
+                        "La clave podría haberse emitido. "
+                        "Actualiza el listado antes de volver "
+                        "a solicitar otra."
+                    )
+
+            else:
+                st.success("API key generada correctamente.")
+
+                st.warning(
+                    "Copia el secreto ahora. "
+                    "No podrás recuperarlo posteriormente."
+                )
+
+                st.code(resultado.api_key, language=None)
+
+    claves = [
+        clave
+        for clave in st.session_state["rt_api_keys"]
+        if clave.deleted_at is None
+    ]
+
+    if not claves:
+        st.info(
+            "Actualiza el listado para consultar tus claves "
+            "o genera una nueva."
+        )
+
+        return
+
+    seleccionada = _clave_seleccionada()
+
+    if seleccionada is not None:
+        st.caption(
+            f"Selección actual: "
+            f"{_etiqueta_clave(seleccionada)}"
+        )
+
+        if not seleccionada.is_active:
+            st.warning(
+                "Esta clave está inactiva. "
+                "Solo permite consultar el historial autorizado."
+            )
+
+    opciones = {clave.id: clave for clave in claves}
+
+    with st.form("rt_form_seleccionar_clave"):
+        api_key_id = st.selectbox(
+            "Seleccionar credencial",
+            options=list(opciones),
+            index=None,
+            format_func=lambda identificador: _etiqueta_clave(
+                opciones[identificador]
+            ),
+            placeholder="Selecciona una API key",
+        )
+
+        enviado = st.form_submit_button(
+            "Confirmar selección",
+            use_container_width=True,
+        )
+
+    if enviado:
+        if api_key_id is None:
+            st.error("Selecciona una API key.")
+
+        else:
+            try:
+                _seleccionar_clave(cliente, api_key_id)
+
+            except ErrorCliente as error:
+                _gestionar_error_acceso(error)
+
+            else:
+                st.rerun()
+
+
+def _dibujar_cambio_password(cliente: ApiClient) -> None:
+    """Presenta el formulario de cambio de contraseña."""
+    with st.expander("Cambiar contraseña"):
+        with st.form("rt_form_password", clear_on_submit=True):
+            actual = st.text_input("Contraseña actual", type="password")
+            nueva = st.text_input("Nueva contraseña", type="password")
+            confirmacion = st.text_input(
+                "Repetir nueva contraseña",
+                type="password",
+            )
+
+            enviado = st.form_submit_button(
+                "Cambiar contraseña",
+                use_container_width=True,
+            )
+
+        if not enviado:
+            return
+
+        if nueva != confirmacion:
+            st.error("Las contraseñas no coinciden.")
+
+            return
+
+        try:
+            _cambiar_password(cliente, actual, nueva, confirmacion)
+
+        except ValueError:
+            st.error("Comprueba las contraseñas introducidas.")
+
+        except ErrorCliente as error:
+            incierto = (
+                isinstance(
+                    error,
+                    (ErrorTransporte, RespuestaIncompatible),
+                )
+                or (
+                    isinstance(error, ErrorHTTP)
+                    and error.status_code >= 500
+                )
+            )
+
+            if incierto:
+                _limpiar_autenticacion()
+
+                st.session_state["rt_aviso"] = (
+                    "error",
+                    "No se ha podido confirmar el cambio de "
+                    "contraseña. Inicia sesión nuevamente.",
+                )
+
+                st.rerun()
+
+            _gestionar_error_acceso(error)
+
+        else:
+            st.session_state["rt_aviso"] = (
+                "success",
+                "Contraseña modificada. Inicia sesión nuevamente.",
+            )
+
+            st.rerun()
+
+def _dibujar_cuenta(cliente: ApiClient) -> None:
+    """Presenta el perfil y las operaciones de cuenta."""
+    usuario = st.session_state["rt_usuario"]
+
+    st.markdown("### Cuenta")
+
+    if usuario is not None:
+        st.write(usuario.email)
+
+    if st.button(
+        "Actualizar perfil",
+        key="rt_actualizar_usuario",
+        use_container_width=True,
+    ):
+        try:
+            _actualizar_usuario(cliente)
+
+        except ErrorCliente as error:
+            _gestionar_error_acceso(error)
+
+        else:
+            st.rerun()
+
+    _dibujar_gestion_claves(cliente)
+    _dibujar_cambio_password(cliente)
+
+def _dibujar_cierre_acceso(cliente: ApiClient) -> None:
+    """Permite finalizar la identidad activa."""
+    modo = st.session_state["rt_modo_acceso"]
+
+    etiqueta = (
+        "Cerrar sesión"
+        if modo == "sesion"
+        else "Finalizar acceso"
+    )
+
+    if not st.button(
+        etiqueta,
+        key="rt_cerrar_acceso",
+        use_container_width=True,
+    ):
+        return
+
+    try:
+        _cerrar_sesion(cliente)
+
+    except ErrorCliente:
+        st.session_state["rt_aviso"] = (
+            "info",
+            "Acceso local finalizado. No se ha podido "
+            "confirmar el cierre remoto de la sesión.",
+        )
+
+    else:
+        st.session_state["rt_aviso"] = (
+            "success",
+            "Acceso finalizado correctamente.",
+        )
+
+    st.rerun()
+
+def _dibujar_autenticacion(cliente: ApiClient) -> None:
+    """Presenta los controles correspondientes a la identidad."""
+    sesion = st.session_state
+    modo = sesion["rt_modo_acceso"]
+
+    if modo is None:
+        _dibujar_acceso(cliente)
+
+        return
+
+    if modo == "sesion":
+        _dibujar_cuenta(cliente)
+
+    elif modo == "anonimo":
+        st.markdown("### Acceso anónimo")
+
+    elif modo == "original":
+        st.markdown("### Acceso mediante API key")
+
+    rol = sesion["rt_rol"]
+
+    if rol is not None:
+        st.caption(f"Rol de acceso: {rol.value.upper()}")
+
+    if modo == "sesion" and sesion["rt_api_key_id"] is None:
+        st.info("Selecciona una API key para utilizar el asistente.")
+
+    _dibujar_cierre_acceso(cliente)
+
+    st.divider()
 
 
 # =========================================================

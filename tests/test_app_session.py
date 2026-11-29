@@ -7,11 +7,16 @@ from uuid import UUID
 
 import app
 
-
+from api.error_catalog import ErrorCode
+from api_client import (
+    ErrorHTTP,
+    RespuestaIncompatible,
+)
 from api.schemas import (
     ApiKeyCreatedOut,
     ApiKeyCreateIn,
     ApiKeyOut,
+    ErrorOut,
     LoginOut,
     UserOut,
 )
@@ -1042,3 +1047,109 @@ def test_credenciales_clave_inactiva(
     ]
 
     assert app._credenciales_asistente() is None
+
+
+
+# =========================================================
+# PRESENTACIÓN SEGURA
+# =========================================================
+
+
+def test_etiqueta_clave(clave_registrada):
+    etiqueta = app._etiqueta_clave(clave_registrada)
+
+    assert "USER" in etiqueta
+    assert "Activa" in etiqueta
+    assert str(clave_registrada.id)[:8] in etiqueta
+
+
+def test_etiqueta_clave_inactiva(clave_registrada):
+    clave = clave_registrada.model_copy(
+        update={"is_active": False},
+    )
+
+    assert "Inactiva" in app._etiqueta_clave(clave)
+
+
+def test_mensaje_error_no_expone_contenido():
+    error = ErrorHTTP(
+        401,
+        ErrorOut(
+            code=ErrorCode.INVALID_CREDENTIALS,
+            message="secreto-ficticio",
+            request_id="550e8400-e29b-41d4-a716-446655440010",
+        ),
+    )
+
+    mensaje = app._mensaje_error_cliente(error)
+
+    assert "secreto-ficticio" not in mensaje
+    assert mensaje == (
+        "Las credenciales proporcionadas no son válidas."
+    )
+
+
+def test_mensaje_error_rate_limit():
+    error = ErrorHTTP(
+        429,
+        ErrorOut(
+            code=ErrorCode.RATE_LIMIT_EXCEEDED,
+            message="Límite alcanzado.",
+            request_id="550e8400-e29b-41d4-a716-446655440010",
+        ),
+        retry_after=30,
+    )
+
+    mensaje = app._mensaje_error_cliente(error)
+
+    assert "30 segundos" in mensaje
+
+
+@pytest.mark.parametrize(
+    "error, fragmento",
+    [
+        (
+            ErrorTransporte(timeout=True),
+            "No se ha podido confirmar",
+        ),
+        (
+            ErrorTransporte(),
+            "comunicación",
+        ),
+        (
+            RespuestaIncompatible(200),
+            "no es compatible",
+        ),
+    ],
+)
+def test_mensaje_error_local(error, fragmento):
+    mensaje = app._mensaje_error_cliente(error)
+
+    assert fragmento in mensaje
+
+
+def test_gestionar_sesion_caducada(
+    cuenta_autenticada,
+    monkeypatch,
+):
+    rerun = Mock()
+
+    monkeypatch.setattr(app.st, "rerun", rerun)
+    monkeypatch.setattr(app.st, "error", Mock())
+
+    error = ErrorHTTP(
+        401,
+        ErrorOut(
+            code=ErrorCode.SESSION_EXPIRED,
+            message="Sesión caducada.",
+            request_id="550e8400-e29b-41d4-a716-446655440010",
+        ),
+    )
+
+    app._gestionar_error_acceso(error)
+
+    assert cuenta_autenticada["rt_session_token"] is None
+    assert cuenta_autenticada["rt_modo_acceso"] is None
+    assert cuenta_autenticada["rt_usuario"] is None
+
+    rerun.assert_called_once()
