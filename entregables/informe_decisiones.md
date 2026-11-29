@@ -189,6 +189,93 @@ Las limitaciones técnicas identificadas se documentan en las evidencias de la f
 
 La siguiente fase adaptará Streamlit para utilizar exclusivamente la API REST como mecanismo de comunicación con el backend.
 
+
+## Streamlit como cliente HTTP — Fase 09
+
+La interfaz desarrollada durante el PB02 se ha adaptado para funcionar como consumidor de la API REST.
+
+Se conserva la presentación del producto, pero se traslada la autoridad sobre autenticación, ejecución, persistencia y estado operativo al backend.
+
+### Decisiones de implementación
+
+| Componente | Decisión |
+|---|---|
+| Arquitectura | Separación entre presentación y ejecución del asistente. |
+| Cliente HTTP | Componente independiente en api_client.py. |
+| Transporte | httpx mediante peticiones síncronas. |
+| Configuración | API_BASE_URL como única dirección del backend. |
+| Contratos | Reutilización de los modelos públicos de api.schemas. |
+| Autenticación | Cabeceras centralizadas según modalidad de acceso. |
+| Estado | Aislamiento de datos mediante st.session_state. |
+| Identidad | Limpieza del contexto al cambiar de consumidor o clave. |
+| Conversaciones | Identificadores generados exclusivamente por el backend. |
+| Multimodalidad | Envío multipart sin almacenamiento local permanente. |
+| Geografía | Representación de resultados confirmados por el backend. |
+| HITL | Resolución mediante thread_id y approval_id. |
+| Historial | Consulta independiente y de solo lectura. |
+| Errores | Diferenciación entre HTTP, transporte y respuesta incompatible. |
+| Reruns | Peticiones asociadas a acciones explícitas del consumidor. |
+| Recuperación | Bloqueo conservador del hilo ante resultados inciertos. |
+
+### Independencia del cliente
+
+Se ha optado por conservar app.py como punto de entrada de Streamlit y centralizar las comunicaciones en api_client.py.
+
+Esta organización evita duplicar contratos, validaciones y lógica de comunicación.
+
+Los contratos compartidos no requieren inicializar LangGraph, Gemini, ChromaDB ni conexiones a PostgreSQL.
+
+La interfaz puede utilizar un backend local o remoto modificando API_BASE_URL, sin alterar su código.
+
+### Autenticación y autorización
+
+Se admiten tres modalidades de acceso:
+
+- Consumidor Free anónimo.
+- Cuenta autenticada mediante sesión y clave seleccionada.
+- Consumidor identificado mediante una API key original.
+
+Las funcionalidades visibles se adaptan al rol y al estado de la credencial.
+
+La ocultación de controles no constituye un mecanismo de autorización. FastAPI comprueba los permisos de cada operación.
+
+### Estado operativo y persistencia
+
+La interfaz conserva una representación del último resultado público confirmado, pero no sustituye al checkpoint de LangGraph.
+
+El historial persistente se consulta mediante endpoints autorizados y permanece separado de la conversación operativa.
+
+Esta separación evita confundir la recuperación de mensajes históricos con la recuperación del estado interno del agente.
+
+### Robustez y resultados inciertos
+
+El cliente utiliza un timeout de 90 segundos para las operaciones del asistente y de 10 segundos para las operaciones ordinarias.
+
+El presupuesto temporal del cliente es superior al del backend.
+
+Un fallo de comunicación no permite garantizar que una operación remota no haya sido ejecutada.
+
+Por ello, no se reintentan automáticamente las operaciones POST cuyo resultado sea incierto.
+
+Cuando no puede confirmarse el estado operativo, se impide continuar el hilo afectado y se permite iniciar una nueva conversación o consultar el historial autorizado.
+
+### Impacto arquitectónico
+
+La separación mediante HTTP permite evolucionar o sustituir el frontend sin reconstruir el núcleo del asistente.
+
+También facilita el despliegue independiente del backend, manteniendo las credenciales de los proveedores y de PostgreSQL fuera de los requisitos de ejecución del cliente.
+
+La contenerización y el despliegue remoto se abordarán en las fases 10 y 11.
+
+### Validación
+
+Las evidencias se recogen en
+[evidencias/fase-09-streamlit.md](evidencias/fase-09-streamlit.md).
+
+La regresión completa ha superado 2437 pruebas en 20,06 segundos.
+
+Se han incorporado 316 pruebas netas respecto a la fase anterior.
+
 ## Material de consulta
 
 - [README](../README.md): entrada al proyecto e instalación.

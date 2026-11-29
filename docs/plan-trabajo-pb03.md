@@ -302,27 +302,40 @@ La integración definitiva con FastAPI se realizará en la fase 08.
 
 **Evidencias:** [Fase 08 — Integración HTTP](../entregables/evidencias/fase-08-integracion-http.md).
 
+
 ### Fase 09 — Streamlit como cliente HTTP
 
 **Rama:** feature/streamlit-http.
 
 **Dependencias:** fases 03, 04 y 08.
 
-- [ ] Conservar los componentes visuales reutilizables.
-- [ ] Implementar el cliente HTTP centralizado y API_BASE_URL.
-- [ ] Adaptar estado de sesión, autenticación y selección de claves.
-- [ ] Integrar consultas textuales, imágenes y ubicación.
-- [ ] Adaptar fuentes, mapas y presentación de resultados.
-- [ ] Integrar HITL, reformulación e historial autorizado.
-- [ ] Gestionar errores, incertidumbre y reruns.
-- [ ] Eliminar las dependencias directas del núcleo y del almacenamiento.
-- [ ] Ejecutar la validación del cliente.
+- [x] Conservar los componentes visuales reutilizables.
+- [x] Implementar el cliente HTTP centralizado y API_BASE_URL.
+- [x] Adaptar estado de sesión, autenticación y selección de claves.
+- [x] Integrar consultas textuales, imágenes y ubicación.
+- [x] Adaptar fuentes, mapas y presentación de resultados.
+- [x] Integrar HITL, reformulación e historial autorizado.
+- [x] Gestionar errores, incertidumbre y reruns.
+- [x] Eliminar las dependencias directas del núcleo y del almacenamiento.
+- [x] Completar el registro de la validación del cliente.
 
-**Archivo principal:** app.py.
+**Archivos:** app.py, api_client.py y componentes de pruebas asociados.
 
-**Finalización:** interfaz funcional mediante HTTP, sin dependencia directa de LangGraph ni PostgreSQL.
+**Resultado:** interfaz migrada a cliente HTTP, con autenticación,
+consultas textuales y multimodales, HITL e historial persistente.
+
+El backend dispone de 29 operaciones HTTP tras incorporar
+GET /auth/api-key.
+
+**Estado:** implementada y validada funcionalmente en los recorridos
+principales. Pendiente de cierre de evidencias e integración.
+
+**Finalización:** interfaz funcional mediante HTTP, sin dependencia
+operativa directa de LangGraph ni PostgreSQL.
 
 **Referencia:** especificación 07.
+
+**Evidencias:** [Fase 09 — Streamlit](../entregables/evidencias/fase-09-streamlit.md).
 
 ### Fase 10 — Docker y validación local
 
