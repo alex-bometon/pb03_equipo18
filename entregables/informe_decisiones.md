@@ -276,6 +276,280 @@ La regresión completa ha superado 2437 pruebas en 20,06 segundos.
 
 Se han incorporado 316 pruebas netas respecto a la fase anterior.
 
+## Contenerización y despliegue — Fases 10 y 11
+
+### Arquitectura desplegada
+
+```mermaid
+flowchart LR
+    U[Consumidor] --> S[Streamlit local]
+    S <-->|HTTPS| A
+
+    subgraph Render
+        subgraph Docker
+            A[FastAPI] --> G[LangGraph]
+            G --> R[RAG y herramientas]
+            R --> C[(ChromaDB)]
+            G --> H[MemorySaver]
+        end
+        A <--> P[(PostgreSQL gestionado)]
+    end
+
+    R --> M[Gemini]
+    G --> M
+    R --> D[API municipal]
+```
+
+El backend se encuentra disponible en:
+
+https://reciclatia-api.onrender.com
+
+Se ha decidido mantener FastAPI, LangGraph y RAG dentro de una única imagen Docker.
+
+Esta decisión reduce la complejidad operativa, evita comunicaciones adicionales entre servicios y mantiene el índice documental junto al código que lo utiliza.
+
+PostgreSQL permanece fuera del contenedor para garantizar que el historial no dependa del almacenamiento efímero del backend.
+
+Streamlit se ejecuta localmente y consume la API pública mediante HTTPS.
+
+### Construcción reproducible
+
+La imagen utiliza Python 3.13.2-slim e incorpora el corpus y los embeddings previamente generados.
+
+ChromaDB se reconstruye durante el build, sin realizar nuevas peticiones a Gemini.
+
+El backend se ejecuta mediante un usuario sin privilegios administrativos y escucha en el puerto proporcionado por Render.
+
+Las credenciales se suministran durante la ejecución.
+
+### Resultados de infraestructura
+
+| Parámetro | Resultado |
+|---|---:|
+| Tamaño de la imagen Docker local | 1,53 GB |
+| Tamaño de contenido | 330 MB |
+| Memoria inicial de FastAPI | 157,8 MiB |
+| CPU inicial de FastAPI | 0,21 % |
+| Memoria de PostgreSQL local | 461,9 MiB |
+| Tamaño del índice ChromaDB | 5,3 MB |
+| Arquitectura local | linux/arm64 |
+
+Las mediciones corresponden a una captura puntual en reposo.
+
+No constituyen una prueba de carga ni representan el consumo máximo del servicio desplegado.
+
+## Persistencia y recuperación
+
+PostgreSQL conserva usuarios, credenciales, conversaciones y mensajes confirmados.
+
+MemorySaver mantiene el estado operativo de LangGraph durante la vida del proceso.
+
+Se ha comprobado la conservación del historial después de reiniciar el Web Service de Render, manteniendo la misma base de datos PostgreSQL.
+
+La interfaz ha podido recuperar los mensajes anteriores al reinicio.
+
+Este resultado demuestra que la persistencia relacional es independiente del ciclo de vida del backend.
+
+Los checkpoints, las sesiones y los contadores mantenidos en memoria no se recuperan automáticamente después del reinicio.
+
+## Conclusiones de arquitectura y costes
+
+### Infraestructura
+
+Para la entrega académica se ha seleccionado una infraestructura gratuita de Render.
+
+Tarifas de referencia consultadas el 29/11/2026:
+
+| Componente | Free | Alternativa básica de pago |
+|---|---:|---:|
+| Render Web Service | 0 USD/mes | 7 USD/mes |
+| Render PostgreSQL | 0 USD/mes | 6 USD/mes |
+| ChromaDB integrado | 0 USD adicionales | 0 USD adicionales |
+| Streamlit local | 0 USD | 0 USD |
+| Total base | 0 USD/mes | 13 USD/mes |
+
+La alternativa de pago constituye una referencia mínima y no incluye posibles costes adicionales de almacenamiento, transferencia o impuestos.
+
+El Web Service gratuito dispone de 512 MB de RAM y PostgreSQL gratuito de 256 MB de RAM y 1 GB de almacenamiento.
+
+Render suspende los servicios web gratuitos después de 15 minutos de inactividad y las bases PostgreSQL gratuitas caducan a los 30 días de su creación.
+
+Estas condiciones limitan la disponibilidad y la continuidad del producto fuera del contexto académico.
+
+### Consumo del modelo
+
+Modelos configurados:
+
+- gemini-3.5-flash-lite.
+- gemini-embedding-2.
+
+Tarifas estándar de pago por millón de tokens:
+
+| Operación | USD |
+|---|---:|
+| Gemini Flash-Lite: entrada | 0,30 |
+| Gemini Flash-Lite: salida | 2,50 |
+| Gemini Embedding 2: entrada textual | 0,20 |
+
+El coste de una consulta depende de todas las invocaciones realizadas por el supervisor, los especialistas, las herramientas y la síntesis.
+
+Para estimar su orden de magnitud se establece un escenario hipotético:
+
+- 10.000 tokens de entrada acumulados.
+- 1.000 tokens de salida acumulados.
+- 500 tokens destinados a embeddings.
+
+Cálculo:
+
+Coste de entrada = 10000 / 1000000 * 0,30 = 0,003 USD
+
+Coste de salida = 1000 / 1000000 * 2,50 = 0,0025 USD
+
+Coste de embeddings = 500 / 1000000 * 0,20 = 0,0001 USD
+
+Coste estimado por consulta = 0,0056 USD
+
+### Proyección económica
+
+| Consultas mensuales | Coste LLM estimado | Total con infraestructura de 13 USD |
+|---|---:|---:|
+| 100 | 0,56 USD | 13,56 USD |
+| 1000 | 5,60 USD | 18,60 USD |
+| 10000 | 56,00 USD | 69,00 USD |
+| 100000 | 560,00 USD | 573,00 USD |
+
+Estas cifras son estimaciones, no mediciones reales de tokens ni importes facturados.
+
+Los modelos disponen de modalidades gratuitas sujetas a cuotas y condiciones del proveedor.
+
+Las consultas multimodales o compuestas pueden incrementar el consumo.
+
+### Escalabilidad
+
+El primer paso ante un incremento de usuarios sería aumentar la capacidad de la instancia y medir el rendimiento bajo carga.
+
+Actualmente se mantiene un proceso Uvicorn y un worker del asistente para conservar la coherencia de los checkpoints, sesiones, bloqueos y contadores.
+
+El escalado horizontal requeriría externalizar dichos recursos y revisar la coordinación de ejecuciones concurrentes.
+
+No se han incorporado Redis, colas, Kubernetes ni múltiples réplicas, puesto que no son necesarios para los requisitos actuales.
+
+### Limitaciones observadas
+
+Durante la contenerización se detectaron diferencias en la interpretación de variables de entorno y en la resolución del host PostgreSQL.
+
+Ambas incidencias impidieron inicialmente el arranque del backend y se resolvieron mediante cambios de configuración.
+
+También se ha reproducido un timeout controlado de ejecución, demostrando que el presupuesto temporal limita el procesamiento y condiciona la recuperación del hilo.
+
+No se dispone todavía de una prueba de carga completa ni de una medición consolidada del consumo máximo de memoria en Render.
+
+### Referencias económicas
+
+- Render Pricing: https://render.com/pricing
+- Render Free: https://render.com/docs/free
+- Gemini API Pricing: https://ai.google.dev/gemini-api/docs/pricing
+
+Fecha de consulta: 29/11/2026.
+
+## Estrategia de CI/CD
+
+### Integración continua
+
+Antes de integrar una versión candidata deben comprobarse:
+
+- Compatibilidad de las dependencias.
+- Contratos HTTP.
+- Pruebas unitarias y de integración.
+- Regresión completa.
+- Ausencia de secretos.
+- Construcción Docker.
+- Reconstrucción del índice documental.
+- Disponibilidad del backend.
+
+La regresión registrada al cierre de la fase 09 ha superado 2437 pruebas en 20,06 segundos.
+
+No se ha incorporado GitHub Actions, puesto que la automatización del pipeline no es obligatoria para el PB03.
+
+Las comprobaciones se ejecutan manualmente antes de integrar las versiones correspondientes.
+
+### Despliegue continuo
+
+El repositorio utiliza las ramas develop y main.
+
+Las funcionalidades se implementan en ramas independientes, se revisan mediante pull requests y se integran en develop.
+
+Las versiones candidatas se integran posteriormente en main.
+
+Render utiliza main como origen del despliegue y construye la imagen mediante el Dockerfile del proyecto.
+
+### Gestión de secretos
+
+Las credenciales locales se almacenan en archivos .env excluidos del control de versiones.
+
+En producción se suministran mediante el panel de variables de entorno de Render.
+
+Los secretos no se incorporan a la imagen Docker ni a los documentos de entrega.
+
+### Rollback
+
+Ante un despliegue defectuoso se debe seleccionar una versión anterior compatible con el esquema PostgreSQL existente.
+
+Después se comprobarán health, autenticación e historial.
+
+El rollback del backend no revierte automáticamente cambios en el esquema relacional ni recupera checkpoints perdidos.
+
+El procedimiento se encuentra documentado, aunque no se ha ejecutado un rollback real durante la validación final.
+
+## Escenarios de fallo académicos
+
+Las siguientes pruebas se han ejecutado mediante una instancia local con parámetros de prueba independientes de producción.
+
+| Escenario | HTTP | Código |
+|---|---:|---|
+| Credencial ausente | 401 | API_KEY_REQUIRED |
+| Límite HTTP agotado | 429 | RATE_LIMIT_EXCEEDED |
+| Presupuesto temporal superado | 504 | AGENT_TIMEOUT |
+
+La prueba del 429 se ha realizado contra el historial, sin consumir recursos del LLM.
+
+El backend ha incluido Retry-After con un valor de 60 segundos.
+
+El 504 se ha reproducido configurando temporalmente el presupuesto de ejecución en 0,001 segundos.
+
+Ante este error no se debe reintentar automáticamente una operación cuyo resultado no pueda confirmarse.
+
+La configuración de producción no se ha modificado.
+
+## Conclusiones finales
+
+ReciclaTÍA ha evolucionado desde un sistema RAG y multiagente ejecutado localmente hasta un servicio accesible mediante una API REST desplegada en infraestructura cloud.
+
+La incorporación de PostgreSQL permite conservar el historial, mientras que FastAPI centraliza los contratos, la autorización y el control de ejecución.
+
+Docker permite reproducir la infraestructura del backend y Render facilita su publicación mediante HTTPS.
+
+Streamlit mantiene la experiencia de usuario sin depender directamente de los componentes internos del agente.
+
+La solución satisface los recorridos principales del producto y las comprobaciones académicas realizadas.
+
+Las principales líneas de evolución serían la persistencia de checkpoints, la externalización de los controles compartidos, la automatización de CI/CD y la evaluación de rendimiento mediante pruebas de carga.
+
+## Evidencias finales
+
+- [Fase 09 — Streamlit](evidencias/fase-09-streamlit.md).
+- [Fase 10 — Docker](evidencias/fase-10-docker.md).
+- [Fase 11 — Render](evidencias/fase-11-render.md).
+- [Fase 12 — Validación final](evidencias/fase-12-validacion-final.md).
+
+## Acceso al servicio
+
+- API: https://reciclatia-api.onrender.com
+- Swagger: https://reciclatia-api.onrender.com/docs
+- Health: https://reciclatia-api.onrender.com/health
+
+La credencial de evaluación se facilita por un canal privado.
+
 ## Material de consulta
 
 - [README](../README.md): entrada al proyecto e instalación.

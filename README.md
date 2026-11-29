@@ -1,154 +1,514 @@
-# ReciclaTIA
+# ReciclaTÍA — PB03 MLOps
 
-**¿No sabes dónde tirar algo?** Esa es la pregunta de la que parte ReciclaTIA. He desarrollado este asistente para consultar cómo gestionar residuos domésticos en **Madrid ciudad**, encontrar puntos limpios y entender la información que ofrece el Ayuntamiento sin tener que buscarla manualmente en varios documentos.
+**¿No sabes dónde tirar algo?**
 
-Puedes escribir una pregunta, adjuntar una foto de un objeto o buscar puntos limpios a partir de unas coordenadas. ReciclaTIA consulta sus fuentes, prepara una respuesta y te permite **aprobar o rechazar el plan** antes de cerrar la conversación.
+ReciclaTÍA es un asistente inteligente especializado en la gestión
+de residuos domésticos y la localización de puntos limpios en Madrid.
 
-Es un proyecto académico de *AI Engineering*. No sustituye la información municipal ni garantiza que un centro esté abierto en el momento de la consulta.
+El proyecto constituye la evolución de los anteriores Project Breaks
+del programa AI Engineering, incorporando una arquitectura MLOps
+con FastAPI, PostgreSQL, Docker y despliegue en Render.
 
-## Qué puedes hacer
+## 1. Servicio desplegado
 
-- Preguntar dónde depositar un residuo: «¿Dónde tiro una botella de plástico?».
-- Consultar qué es un punto limpio fijo, móvil o de proximidad.
-- Buscar puntos limpios cercanos, **si decides facilitar unas coordenadas**.
-- Adjuntar una imagen JPG o PNG para que se describa el objeto; su destino se contrasta después con la documentación.
-- Revisar las fuentes, los resultados geográficos y el plan propuesto.
-- Rechazar el plan, aclarar tu petición y volver a consultar en el mismo hilo.
+| Recurso | Dirección |
+|---|---|
+| API REST | https://reciclatia-api.onrender.com |
+| Swagger | https://reciclatia-api.onrender.com/docs |
+| Health check | https://reciclatia-api.onrender.com/health |
+| OpenAPI | https://reciclatia-api.onrender.com/openapi.json |
 
-La aplicación no utiliza tu ubicación GPS automáticamente. Las distancias son **en línea recta**, no rutas a pie o en coche. Cuando se indican horarios, proceden de información documentada: estar «dentro del horario publicado» **no confirma que una instalación esté abierta de verdad**.
+Las operaciones protegidas requieren una API key válida o una sesión
+autenticada con los permisos correspondientes.
 
-## Ponerlo en marcha
+La credencial de evaluación se facilita mediante un canal privado.
 
-Necesitas **Python 3.11 o 3.12**, conexión a Internet y una clave de Gemini de [Google AI Studio](https://aistudio.google.com/apikey). Gemini es un servicio externo que puede aplicar límites de uso.
+## 2. Funcionalidades
 
-Clona este repositorio y utilízalo desde la rama `main`:
+- Consultas sobre clasificación y gestión de residuos.
+- Búsqueda documental mediante RAG.
+- Orquestación multiagente mediante LangGraph.
+- Identificación visual de residuos.
+- Localización de puntos limpios.
+- Consulta de horarios documentados.
+- Representación de fuentes, mapas y limitaciones.
+- Aprobación y rechazo de planes mediante HITL.
+- Registro y autenticación de usuarios.
+- Gestión de API keys y permisos.
+- Historial persistente mediante PostgreSQL.
+- Control de cuotas, concurrencia y tiempos de ejecución.
+- Gestión estructurada de errores y observabilidad.
 
-```bash
-git clone https://github.com/alex-bometon/pb02-multiagente-equipo18.git
-cd pb02-multiagente-equipo18
+## 3. Arquitectura
+
+```mermaid
+flowchart TD
+    U[Consumidor] --> F[Streamlit local]
+    F --> C[Cliente HTTP]
+    C <-->|HTTPS| A[FastAPI en Render]
+    A --> S[Autenticación y autorización]
+    A --> E[Servicios y control de ejecución]
+    E --> G[LangGraph]
+    E <--> P[(PostgreSQL gestionado)]
+    G --> R[RAG y herramientas]
+    G --> H[HITL y MemorySaver]
+    R --> V[(ChromaDB)]
+    R --> M[Gemini]
+    G --> M
+    R --> D[API municipal]
 ```
 
-Prepara el entorno desde la carpeta principal del proyecto:
+FastAPI, LangGraph, el corpus y ChromaDB se ejecutan dentro de
+una única imagen Docker.
+
+PostgreSQL conserva usuarios, credenciales, conversaciones y mensajes.
+
+MemorySaver conserva el estado operativo de LangGraph durante la
+vida del proceso. No sustituye a PostgreSQL y sus checkpoints se
+pierden al reiniciar el backend.
+
+Streamlit funciona exclusivamente como cliente HTTP, sin ejecutar
+directamente el agente ni acceder a PostgreSQL.
+
+## 4. Tecnologías
+
+| Componente | Tecnología |
+|---|---|
+| Lenguaje | Python 3.13.2 |
+| API REST | FastAPI |
+| Servidor ASGI | Uvicorn |
+| Contratos | Pydantic |
+| Orquestación | LangGraph |
+| Generación | Gemini 3.5 Flash-Lite |
+| Embeddings | Gemini Embedding 2 |
+| Base vectorial | ChromaDB |
+| Persistencia | PostgreSQL, SQLModel y SQLAlchemy |
+| Seguridad | bcrypt, API keys y sesiones |
+| Cliente HTTP | httpx |
+| Interfaz | Streamlit |
+| Contenerización | Docker |
+| Infraestructura cloud | Render |
+| Pruebas | pytest |
+| Metodología | Specification-Driven Development |
+
+## 5. Instalación
+
+Requisitos:
+
+- Python 3.13.2.
+- Git.
+- Docker, únicamente para ejecutar el backend en local.
+- Conexión a Internet.
 
 ```bash
+git clone https://github.com/alex-bometon/pb03_equipo18.git
+cd pb03_equipo18
+
 python -m venv .venv
 source .venv/bin/activate
+
 python -m pip install -r requirements.txt
+python -m pip check
+
 cp .env.example .env
 ```
 
-En Windows (PowerShell), la activación es `.venv\Scripts\Activate.ps1` y la copia puede hacerse con `Copy-Item .env.example .env`.
+En Windows PowerShell, utilizar:
 
-Abre `.env` y sustituye el valor de `GEMINI_API_KEY` por tu clave. **No compartas ni subas este archivo al repositorio**. El proyecto utiliza un corpus de documentos municipales incluido en `data/raw/`.
-
-### Preparar la base de conocimiento
-
-Las consultas usan una base vectorial de **ChromaDB**. Si todavía no existe `output/chroma_db/` y ya tienes `output/embeddings.json`, reconstruye el índice sin volver a pedir embeddings:
-
-```bash
-python main.py rag index --yes
+```powershell
+.venv\Scripts\Activate.ps1
+Copy-Item .env.example .env
 ```
 
-Si no tienes los archivos generados, puedes preparar el corpus e indexarlo desde cero:
+No sobrescribir un archivo .env que ya contenga configuración.
 
-```bash
-python main.py rag index --full --yes
+## 6. Utilizar el servicio desplegado
+
+Para utilizar el backend público no es necesario instalar PostgreSQL,
+reconstruir ChromaDB ni disponer de una clave personal de Gemini.
+
+Configurar en .env:
+
+```dotenv
+API_BASE_URL=https://reciclatia-api.onrender.com
 ```
 
-La opción `--full` vuelve a generar embeddings con Gemini, puede tardar y consumir cuota. No hace falta repetirla para cada ejecución.
-
-### Abrir la aplicación
+Ejecutar:
 
 ```bash
 python -m streamlit run app.py
 ```
 
-Streamlit mostrará en la terminal la dirección local de la web, normalmente `http://localhost:8501`. Una vez abierta, basta con escribir la pregunta en el chat.
+Abrir http://localhost:8501.
 
-## Cómo se utiliza
+El consumidor puede acceder de forma anónima, crear una cuenta,
+iniciar sesión o utilizar una API key original.
 
-La barra lateral permite iniciar otra conversación, establecer los límites de turnos, adjuntar una imagen y activar voluntariamente la entrada de coordenadas. También puedes mostrar los mapas o el diagnóstico técnico del agente.
+## 7. Ejecutar el backend en local
 
-Cuando aparece un plan, tienes dos opciones:
+### 7.1. PostgreSQL
 
-- **Aprobar:** aceptas la propuesta y esa conversación se cierra.
-- **Rechazar:** el plan deja de estar vigente y puedes decir qué quieres cambiar sin empezar desde cero.
+Crear un archivo .env.postgres:
 
-**Aprobar no realiza ninguna acción fuera de la aplicación:** no reserva, no recoge residuos, no envía solicitudes al Ayuntamiento y no modifica datos de servicios externos.
+```dotenv
+POSTGRES_DB=reciclatia
+POSTGRES_USER=reciclatia
+POSTGRES_PASSWORD=SUSTITUIR_POR_CONTRASENA_SEGURA
+```
 
-He preparado un [manual de uso](docs/manual_uso.md) con capturas que conviene hacer, ejemplos de consultas, explicación de cada control, errores habituales y uso desde terminal.
-
-## También funciona desde terminal
+Crear los recursos Docker si todavía no existen:
 
 ```bash
-# Consultar documentos recuperados, sin generar una respuesta
-python main.py rag query "¿Dónde tiro una botella de plástico?"
-
-# Preguntar directamente al RAG
-python main.py rag ask "¿Dónde tiro una botella de plástico?"
-
-# Ejecutar una demostración del agente
-python main.py agente demo "¿Dónde van las pilas?"
-
-# Abrir una conversación interactiva
-python main.py agente interactivo
+docker volume create reciclatia-postgres-data
+docker network create reciclatia-network
 ```
 
-En el modo interactivo, `/ayuda` muestra los comandos. Puedes escribir `aprobar`, `rechazar`, `/estado`, `/traza` o `/nuevo` cuando corresponda. En una demo la aprobación es manual, salvo que indiques `--auto-aprobar` expresamente.
-
-## Cómo está construido
-
-La base del proyecto es un **RAG**: prepara documentos municipales, los divide en fragmentos, los representa mediante embeddings y recupera la información relevante desde ChromaDB. Sobre ese RAG he montado un **sistema multiagente en LangGraph**. El supervisor dirige la consulta al especialista de residuos, al de puntos limpios o a ambos cuando hace falta. Después se prepara una respuesta y el flujo se pausa para la revisión humana (*HITL*).
-
-```mermaid
-flowchart TD
-    U[Consulta desde Streamlit o CLI] --> O[Orquestador]
-    O --> S[Supervisor]
-    S --> R[Especialista de residuos]
-    S --> P[Especialista de puntos limpios]
-    R --> S
-    P --> S
-    S --> Y[Síntesis de respuesta y plan]
-    Y --> S
-    S --> H{{Revisión humana}}
-    H -->|Aprobar| A[Registrar aceptación y cerrar hilo]
-    H -->|Rechazar| X[Retirar plan y permitir una nueva consulta]
-```
-
-El agente puede utilizar cuatro herramientas: el **RAG documental**, una **API municipal de puntos limpios** (con respaldo local si falla), la **hora de Madrid** y **Gemini para describir imágenes**. Las llamadas están restringidas mediante una lista de herramientas permitidas y límites aplicados desde Python.
-
-Los datos de conversación se guardan mediante `MemorySaver` mientras se ejecuta el proceso. **No es una base de datos de usuarios ni un historial permanente**: al reiniciar el servidor se pierden esos checkpoints.
-
-## Dónde está cada cosa
-
-| Ruta | Contenido |
-|---|---|
-| `app.py` | Aplicación web Streamlit |
-| `main.py` | Entrada a los modos de terminal |
-| `src/rag.py` | API del RAG (`responder`) |
-| `src/agent.py` | Procesamiento de turnos y aprobación humana |
-| `src/graph.py` y `src/nodes.py` | Grafo y nodos multiagente |
-| `src/agent_routing.py`, `src/agent_tool_loop.py` | Enrutamiento y ejecución controlada de herramientas |
-| `src/agent_schedule.py`, `src/agent_resultado.py` | Interpretación de horarios y composición de resultados |
-| `src/tools/` | Las cuatro herramientas del asistente |
-| `data/raw/` | Documentos del corpus |
-| `specs/` | Especificaciones técnicas y contratos |
-| `docs/manual_uso.md` | Instrucciones paso a paso |
-| `tests/` | Pruebas y evaluaciones |
-
-## Comprobar el proyecto
+Iniciar PostgreSQL:
 
 ```bash
-python -m pytest tests/ -q --tb=short
-python -m py_compile app.py
+docker run -d \
+    --name reciclatia-postgres \
+    --network reciclatia-network \
+    --env-file .env.postgres \
+    -p 127.0.0.1:5432:5432 \
+    -v reciclatia-postgres-data:/var/lib/postgresql \
+    postgres:18.7
 ```
 
-Los tests automatizados cubren componentes aislados. Para comprobar la experiencia completa hay que ejecutar también consultas reales, verificar la cuota de Gemini y probar tanto la aprobación como el rechazo. Las evaluaciones que llaman a servicios externos pueden consumir cuota.
+Comprobar:
 
-## Alcance y fuentes
+```bash
+docker exec reciclatia-postgres \
+    pg_isready -U reciclatia -d reciclatia
+```
 
-ReciclaTIA trabaja con datos sobre **Madrid ciudad**. No extrapola esas reglas a otros municipios, no crea rutas ni identifica materiales invisibles en una foto. Ante información insuficiente debe pedir una aclaración o reconocer sus límites, no inventar una respuesta.
+### 7.2. Variables de entorno
 
-Las fuentes de partida son archivos CSV y HTML municipales incluidos en `data/raw/`; la búsqueda geográfica usa el servicio [ArcGIS de puntos limpios de Madrid](https://sigma.madrid.es/hosted/rest/services/RESIDUOS/PUNTOS_LIMPIOS/MapServer/5/query). La descripción técnica de los conjuntos de datos y las cuestiones de procedencia están en [specs/09-datos-y-fuentes.md](specs/09-datos-y-fuentes.md).
+Configurar .env:
 
-El código se comparte con fines académicos. La inclusión de una licencia de software y la comprobación de las condiciones de reutilización de todas las fuentes son cuestiones que deben resolverse antes de redistribuirlo con otros fines.
+```dotenv
+DATABASE_URL=postgresql://reciclatia:CONTRASENA@127.0.0.1:5432/reciclatia
+GEMINI_API_KEY=
+ADMIN_EMAIL=
+ADMIN_PASSWORD=
+API_KEY=
+API_BASE_URL=http://localhost:8000
+```
+
+Sustituir los valores de ejemplo por credenciales válidas.
+
+La contraseña administrativa debe tener al menos 12 caracteres,
+no contener espacios y no superar 72 bytes.
+
+Para generar una API key administrativa válida:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Conservar la clave original de forma privada.
+
+Las credenciales administrativas deben ser coherentes con las
+utilizadas para aprovisionar la base de datos existente.
+
+Si la contraseña de PostgreSQL contiene caracteres reservados de
+una URL, codificarlos adecuadamente en DATABASE_URL.
+
+### 7.3. Reconstruir ChromaDB
+
+```bash
+python main.py rag index --yes
+```
+
+El repositorio contiene el corpus y los embeddings necesarios.
+
+La opción --full vuelve a generar los embeddings mediante Gemini
+y solo debe utilizarse cuando sea necesario actualizar el corpus
+o el modelo de embeddings.
+
+### 7.4. Iniciar FastAPI
+
+```bash
+python -m uvicorn api.main:app \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --workers 1 \
+    --no-access-log
+```
+
+Comprobar:
+
+```bash
+curl -i http://localhost:8000/health
+```
+
+Swagger local: http://localhost:8000/docs
+
+Las tablas necesarias se crean durante la inicialización del backend.
+
+### 7.5. Iniciar Streamlit
+
+En una terminal independiente:
+
+```bash
+API_BASE_URL=http://localhost:8000 \
+    python -m streamlit run app.py
+```
+
+## 8. Ejecutar mediante Docker
+
+Crear .env.docker a partir de la configuración local.
+
+```bash
+cp .env .env.docker
+```
+
+Modificar DATABASE_URL para utilizar el nombre del contenedor
+PostgreSQL:
+
+```dotenv
+DATABASE_URL=postgresql://reciclatia:CONTRASENA@reciclatia-postgres:5432/reciclatia
+PORT=8000
+```
+
+Los valores de .env.docker no deben incluir comillas envolventes
+ni comentarios al final de las líneas.
+
+Construir la imagen:
+
+```bash
+docker build -t reciclatia-api:local .
+```
+
+La construcción reconstruye ChromaDB a partir de los embeddings
+versionados, sin requerir credenciales de Gemini.
+
+Detener previamente Uvicorn local si está utilizando el puerto 8000.
+
+Ejecutar:
+
+```bash
+docker run -d \
+    --name reciclatia-api \
+    --network reciclatia-network \
+    --env-file .env.docker \
+    -p 127.0.0.1:8000:8000 \
+    reciclatia-api:local
+```
+
+Comprobar:
+
+```bash
+docker logs --tail 50 reciclatia-api
+
+curl -i http://localhost:8000/health
+```
+
+Para detener y reanudar el servicio:
+
+```bash
+docker stop reciclatia-api
+docker start reciclatia-api
+```
+
+## 9. Contrato HTTP
+
+La API dispone de 29 operaciones documentadas mediante OpenAPI.
+
+Principales endpoints:
+
+| Método | Endpoint | Finalidad |
+|---|---|---|
+| GET | /health | Disponibilidad |
+| POST | /ask | Consulta textual |
+| POST | /ask/image | Consulta multimodal |
+| POST | /approve | Resolución HITL |
+| GET | /threads | Conversaciones autorizadas |
+| GET | /threads/{thread_id}/messages | Historial |
+| POST | /auth/register | Registro |
+| POST | /auth/login | Autenticación |
+| GET | /auth/api-key | Identificación de credencial |
+| POST | /auth/logout | Cierre de sesión |
+| GET | /api-keys | Claves del usuario |
+| POST | /api-keys | Emisión de credenciales |
+
+Existen operaciones adicionales para la gestión de cuentas,
+credenciales, historial y administración.
+
+### Ejemplo de consulta
+
+POST /ask
+
+Cabecera:
+
+`X-API-Key: CREDENCIAL_AUTORIZADA`
+
+Cuerpo:
+
+```json
+{
+    "pregunta": "¿Dónde debo depositar las pilas usadas en Madrid?",
+    "auto_aprobar": false
+}
+```
+
+Si el resultado contiene pendiente_hitl=true, la propuesta puede
+resolverse mediante POST /approve:
+
+```json
+{
+    "thread_id": "UUID-DE-LA-CONVERSACION",
+    "approval_id": "UUID-DE-LA-PROPUESTA",
+    "aprobado": true
+}
+```
+
+Los identificadores deben proceder de la respuesta real del backend.
+
+### Códigos HTTP
+
+| HTTP | Significado |
+|---:|---|
+| 200 | Operación correcta |
+| 201 | Recurso creado |
+| 204 | Operación sin contenido de respuesta |
+| 400 | Solicitud incorrecta |
+| 401 | Credencial ausente o inválida |
+| 403 | Permisos insuficientes |
+| 404 | Recurso no encontrado |
+| 409 | Conflicto de estado |
+| 413 | Imagen por encima de los límites |
+| 415 | Formato no admitido |
+| 422 | Error de validación |
+| 429 | Límite de peticiones alcanzado |
+| 500 | Error interno |
+| 503 | Servicio no disponible |
+| 504 | Tiempo de ejecución superado |
+
+Los contratos completos están disponibles en Swagger y en
+[specs/12-contratos-http.md](specs/12-contratos-http.md).
+
+## 10. Modalidades de acceso y límites
+
+| Característica | Free | User |
+|---|---:|---:|
+| Consultas por minuto | 2 | 5 |
+| Consultas por hora | 10 | 20 |
+| Consultas por día | 30 | 45 |
+| Consultas textuales | Sí | Sí |
+| Consultas multimodales | No | Sí |
+| Historial persistente | Con cuenta | Sí |
+
+Las cuotas comerciales se aplican a las consultas admitidas según
+las reglas del backend.
+
+Además, existe un límite general de 30 peticiones HTTP por minuto
+para las identidades autenticadas.
+
+Parámetros principales:
+
+- Longitud máxima de una consulta: 500 caracteres.
+- Máximo de turnos por conversación: 6.
+- Workers del asistente: 1.
+- Timeout del asistente: 60 segundos.
+- Timeout de generación de Gemini: 45 segundos.
+- Timeout HTTP del cliente para el asistente: 90 segundos.
+- Timeout HTTP ordinario del cliente: 10 segundos.
+
+## 11. Pruebas y validación
+
+La regresión registrada al cierre de la fase 09 ha superado:
+
+`2437 passed in 20.06s`
+
+Para ejecutar las pruebas relacionales es necesario configurar una
+base de datos de pruebas independiente.
+
+Consultar las instrucciones en
+[operaciones de despliegue](docs/operaciones-despliegue.md).
+
+```bash
+python -m pytest tests/ -q --tb=short -ra --durations=10
+```
+
+Las pruebas automatizadas ordinarias no requieren consumir cuota
+de Gemini.
+
+Se han validado:
+
+- Ejecución local y mediante Docker.
+- Despliegue público mediante HTTPS.
+- Conexión con PostgreSQL gestionado.
+- Consumo de la API remota desde Streamlit.
+- Conservación del historial después de reiniciar el Web Service.
+- Escenarios de fallo HTTP 401, 429 y 504.
+
+Las evidencias están disponibles en
+[entregables/evidencias](entregables/evidencias/).
+
+## 12. Seguridad
+
+- Las API keys se almacenan mediante hash.
+- Las contraseñas se protegen mediante bcrypt.
+- Las credenciales originales no pueden recuperarse del almacenamiento.
+- Los permisos se comprueban en el backend.
+- Los secretos no se incorporan a Git ni a la imagen Docker.
+- Los errores públicos incluyen un identificador de petición.
+- Los registros técnicos no deben contener secretos.
+- No se reintentan automáticamente operaciones de resultado incierto.
+
+## 13. Estructura del proyecto
+
+```text
+pb03_equipo18/
+├── api/                 # API REST, seguridad y servicios
+├── src/                 # RAG, agentes y persistencia
+├── data/raw/            # Corpus documental
+├── output/              # Artefactos e índice vectorial
+├── assets/              # Imágenes de ejemplo
+├── tests/               # Pruebas automatizadas
+├── specs/               # Especificaciones técnicas
+├── docs/                # Documentación operativa
+├── entregables/         # Informe y evidencias
+├── app.py               # Interfaz Streamlit
+├── api_client.py        # Cliente HTTP
+├── main.py              # CLI
+├── config.py            # Configuración del núcleo
+├── Dockerfile
+├── .dockerignore
+├── .env.example
+└── requirements.txt
+```
+
+## 14. Limitaciones
+
+ReciclaTÍA trabaja con información municipal de Madrid ciudad.
+
+No garantiza la disponibilidad real de las instalaciones, no calcula
+rutas de desplazamiento y no ejecuta actuaciones municipales.
+
+La ubicación se proporciona voluntariamente mediante coordenadas.
+
+Las imágenes pueden contener información ambigua y deben contrastarse
+con evidencia documental.
+
+La aprobación de un plan no desencadena actuaciones externas.
+
+La infraestructura gratuita de Render está sujeta a restricciones
+de capacidad, inactividad y duración de PostgreSQL.
+
+El servicio utiliza un único proceso debido a que los checkpoints,
+las sesiones y los controles de admisión se mantienen en memoria.
+
+## 15. Documentación
+
+- [Manual de uso](docs/manual_uso.md).
+- [Operaciones de despliegue](docs/operaciones-despliegue.md).
+- [Plan de trabajo](docs/plan-trabajo-pb03.md).
+- [Plan de pruebas](docs/plan-pruebas.md).
+- [Flujo de desarrollo](docs/flujo-desarrollo.md).
+- [Especificaciones técnicas](specs/00-producto.md).
+- [Datos y fuentes](specs/09-datos-y-fuentes.md).
+- [Informe de decisiones](entregables/informe_decisiones.md).
+
+Proyecto desarrollado individualmente con fines académicos.

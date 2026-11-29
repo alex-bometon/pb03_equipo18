@@ -1,176 +1,309 @@
-# Manual de uso de ReciclaTIA
+# Manual de uso — ReciclaTÍA PB03
 
-Este manual explica cómo instalar ReciclaTIA y utilizarla sin necesitar conocimientos de agentes, embeddings ni bases de datos vectoriales. Al final también incluyo el modo de terminal y algunas comprobaciones útiles para revisar el proyecto.
+## 1. Acceder a ReciclaTÍA
 
-## 1. Qué necesitas
+ReciclaTÍA permite consultar cómo gestionar residuos domésticos
+y localizar puntos limpios en Madrid.
 
-- Un ordenador con Python 3.11 o 3.12.
-- Conexión a Internet para utilizar Gemini.
-- Una clave de API de [Google AI Studio](https://aistudio.google.com/apikey).
-- El repositorio de ReciclaTIA, en la rama `main`.
+Para utilizar el servicio desplegado, seguir las instrucciones
+de instalación del [README](../README.md).
 
-La aplicación se ejecuta en tu ordenador. No necesitas desplegarla en un servidor ni crear una cuenta de usuario.
+Configurar:
 
-## 2. Instalación
-
-Abre una terminal y ejecuta:
-
-```bash
-git clone https://github.com/alex-bometon/pb02-multiagente-equipo18.git
-cd pb02-multiagente-equipo18
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-cp .env.example .env
+```dotenv
+API_BASE_URL=https://reciclatia-api.onrender.com
 ```
 
-En Windows PowerShell, utiliza `.venv\Scripts\Activate.ps1` y `Copy-Item .env.example .env` en lugar de los dos comandos equivalentes de macOS/Linux.
-
-Edita `.env` para indicar `GEMINI_API_KEY`. Mantén la clave fuera de Git. La opción de trazabilidad LangSmith del ejemplo es opcional; no necesitas configurarla para utilizar ReciclaTIA.
-
-### Crear o reconstruir el índice
-
-El asistente consulta un índice local de ChromaDB. Hay dos situaciones:
-
-**Tienes `output/embeddings.json`, pero no `output/chroma_db/`:**
-
-```bash
-python main.py rag index --yes
-```
-
-**No tienes los embeddings preparados o has cambiado el corpus o el modelo de embeddings:**
-
-```bash
-python main.py rag index --full --yes
-```
-
-La segunda opción implica llamadas a Gemini. No cambies las dimensiones del modelo ni elimines los artefactos sin revisar antes cómo se construyó el índice: los vectores de las preguntas deben ser compatibles con los almacenados.
-
-## 3. Abrir ReciclaTIA
-
-Con el entorno virtual activo, ejecuta desde la carpeta principal:
+Iniciar la interfaz:
 
 ```bash
 python -m streamlit run app.py
 ```
 
-La terminal mostrará una dirección local, habitualmente `http://localhost:8501`. Ábrela en el navegador si no se abre sola.
+Abrir http://localhost:8501.
 
-La pantalla tiene un **chat central** y una **barra lateral** con los ajustes. Los botones de ejemplos son consultas normales: puedes utilizarlos para familiarizarte con la aplicación.
+No es necesario disponer de una clave personal de Gemini ni instalar
+una base de datos para utilizar el servicio remoto.
 
-## 4. Hacer tu primera consulta
+## 2. Modalidades de acceso
 
-Prueba con:
+### Acceso anónimo
 
-> ¿Dónde tiro una botella de plástico?
+Seleccionar Continuar como anónimo.
 
-ReciclaTIA buscará información que respalde la respuesta. El especialista correspondiente consulta el RAG; la respuesta puede incluir referencias documentales. Después aparecerá un plan para que lo revises.
+Permite realizar consultas textuales dentro de los límites Free,
+sin crear una cuenta.
 
-Otra consulta útil:
+El acceso anónimo no permite consultar imágenes ni recuperar
+el historial persistente.
 
-> ¿Qué es un punto limpio móvil?
+### Cuenta registrada
 
-Puedes consultar definiciones y horarios publicados, pero un horario documentado no equivale a confirmación de apertura o presencia física en ese momento.
+1. Abrir Crear cuenta.
+2. Introducir un correo electrónico y una contraseña válida.
+3. Confirmar la contraseña.
+4. Registrarse.
+5. Iniciar sesión.
 
-### ¿Qué significa «Revisar el plan»?
+El registro no inicia automáticamente una sesión.
 
-El sistema se detiene antes de terminar. Esta pausa se llama **HITL** (*human in the loop*).
+### Acceso mediante API key
 
-**Aprobar** significa que aceptas el plan y cierras esa conversación. **Rechazar** significa que no lo aceptas y quieres corregirlo: puedes escribir, por ejemplo, «me refería a un punto limpio fijo» o «quiero cambiar de distrito». No tienes que abrir otro hilo para reformular.
+Seleccionar Utilizar una API key e introducir una credencial
+original válida.
 
-La aprobación **no ordena ninguna actuación real**. Solo registra tu decisión en la conversación.
+El backend determinará los permisos asociados a dicha clave.
 
-## 5. Buscar puntos limpios cercanos
+## 3. Gestión de credenciales
 
-Abre la barra lateral y activa **Aportar coordenadas**. Introduce una latitud y una longitud de la ubicación que quieras consultar. Los valores que aparecen inicialmente son un ejemplo del centro de Madrid: **no son una lectura del GPS ni tu ubicación real**.
+Desde una cuenta autenticada se pueden consultar, emitir y seleccionar
+las API keys autorizadas.
 
-Después puedes preguntar:
+Para generar una clave:
 
-> Busca puntos limpios de proximidad cerca de estas coordenadas.
+1. Abrir Generar API key.
+2. Seleccionar el rol disponible.
+3. Confirmar la emisión.
+4. Guardar el secreto original de forma privada.
+5. Seleccionar la nueva clave.
 
-Si hay resultados geográficos, la aplicación puede mostrar una tabla y un mapa. El resultado distingue si procede de la **API municipal** o del **corpus local de respaldo**. Este último puede contener información desactualizada.
+El secreto solo se muestra durante su emisión.
 
-El radio predeterminado de la herramienta geográfica es de 2.000 metros y su máximo permitido es de 5.000 metros. La distancia calculada es geográfica, en línea recta. ReciclaTIA no calcula itinerarios.
+Las claves User requieren autorización del backend.
 
-Si no proporcionas coordenadas, no debería iniciar una búsqueda de proximidad usando una ubicación supuesta. Te pedirá la información que falta.
+Una clave inactiva no permite ejecutar el asistente, aunque su
+historial puede continuar disponible mediante una cuenta autorizada.
 
-### Horarios y disponibilidad
+## 4. Realizar una consulta
 
-Para algunas consultas el agente compara la hora de Madrid con los horarios documentados de los puntos limpios. Si indica que uno está **dentro del horario publicado**, solo está comparando esos datos. Puede haber festivos, incidencias o cambios que no figuren en el corpus. Antes de desplazarte, compruébalo con el servicio municipal.
+Escribir una pregunta en el chat.
 
-## 6. Consultar con una fotografía
+Ejemplos:
 
-En la barra lateral, utiliza **Adjuntar imagen de un residuo**. Se admiten JPG/JPEG o PNG, con un tamaño máximo de 5 MiB y una resolución de hasta 16 megapíxeles.
+- ¿Dónde tiro una botella de plástico?
+- ¿Dónde debo depositar las pilas usadas?
+- ¿Qué residuos acepta un punto limpio fijo?
+- ¿Cómo debo gestionar el aceite de cocina usado?
 
-Puedes escribir:
+El asistente consulta sus fuentes documentales y presenta una
+respuesta fundamentada.
 
-> ¿Qué objeto aparece en esta imagen y dónde debería depositarlo?
+Si la evidencia es insuficiente, puede solicitar una aclaración
+o abstenerse de responder.
 
-Gemini describe lo que ve. Si un material no se distingue con claridad, esa incertidumbre debe mantenerse. Para recomendar un contenedor, el agente necesita documentación del RAG; la foto por sí sola no demuestra el destino correcto.
+La longitud máxima de una pregunta es de 500 caracteres.
 
-La imagen se guarda temporalmente en una subcarpeta de `assets/` para procesar el turno y se elimina cuando termina ese procesamiento. Aun así, su contenido se envía al proveedor del modelo para el análisis visual: evita incluir información personal o sensible.
+## 5. Aprobar o rechazar un plan
 
-## 7. Controles de la barra lateral
+Cuando el agente presenta una propuesta pendiente, aparecen los
+controles de aprobación y rechazo.
 
-| Control | Para qué sirve |
+### Aprobar
+
+Registra la aceptación del plan y finaliza la conversación.
+
+### Rechazar
+
+Retira la propuesta pendiente y permite reformular la consulta,
+siempre que el hilo siga disponible y no se hayan agotado los turnos.
+
+Por ejemplo:
+
+> Me refería a un punto limpio fijo, no a uno móvil.
+
+La aprobación no ejecuta recogidas, reservas ni solicitudes
+al Ayuntamiento.
+
+Aprobar o rechazar no consume un nuevo turno de consulta.
+
+## 6. Consultar mediante una fotografía
+
+Esta funcionalidad está disponible para credenciales User y Admin.
+
+1. Adjuntar una imagen JPG, JPEG o PNG.
+2. Escribir una pregunta sobre el residuo.
+3. Enviar la consulta.
+4. Revisar la respuesta y sus fuentes.
+
+Ejemplo:
+
+> ¿Cómo debo reciclar el objeto de esta fotografía?
+
+El backend admite inicialmente imágenes de hasta 20 MiB y
+32 megapíxeles.
+
+Las imágenes se adaptan cuando resulta necesario a los límites
+de procesamiento de 5 MiB y 16 megapíxeles.
+
+La identificación visual no sustituye a la evidencia documental
+necesaria para recomendar un destino de reciclaje.
+
+El contenido visual se envía al proveedor del modelo. No adjuntar
+documentos personales ni fotografías con información sensible.
+
+## 7. Localizar puntos limpios
+
+Activar la opción Aportar coordenadas e introducir la latitud
+y longitud de la ubicación que se desea consultar.
+
+Ejemplo de coordenadas del centro de Madrid:
+
+```text
+Latitud: 40.4168
+Longitud: -3.7038
+```
+
+Consultar:
+
+> ¿Cuál es el punto limpio fijo más cercano?
+
+Cuando exista información geográfica, la interfaz podrá mostrar
+una tabla de resultados y su representación en un mapa.
+
+Las distancias corresponden a proximidad geográfica, no a rutas
+a pie o en coche.
+
+La ubicación es voluntaria. ReciclaTÍA no obtiene automáticamente
+la posición GPS del dispositivo.
+
+La información puede proceder de la API municipal o del corpus
+local de respaldo. La procedencia se indica en la respuesta.
+
+## 8. Consultar el historial
+
+Con una cuenta y una credencial autorizada, o mediante una API key
+con permisos de historial:
+
+1. Abrir Historial de conversaciones.
+2. Pulsar Actualizar historial.
+3. Seleccionar una conversación.
+4. Consultar sus mensajes.
+
+El historial procede de PostgreSQL.
+
+Consultar una conversación histórica no modifica el hilo operativo
+actual ni recupera automáticamente los checkpoints de LangGraph.
+
+Los mensajes persistidos se conservan después de reiniciar el
+backend, siempre que se mantenga la misma base de datos.
+
+## 9. Controles de la aplicación
+
+| Control | Función |
 |---|---|
-| Nueva conversación | Crea otro `thread_id` y limpia el chat de esa sesión |
-| Máximo de turnos | Limita las consultas del hilo; se ajusta antes del primer mensaje |
-| Rondas LLM por especialista | Limita las rondas del modelo durante el procesamiento |
-| Aportar coordenadas | Autoriza a utilizar las coordenadas que escribas |
-| Adjuntar imagen | Envía una imagen válida a la siguiente consulta |
-| Mostrar mapas | Activa o desactiva la representación geográfica |
-| Mostrar depuración | Muestra el estado técnico, las decisiones del grafo y la traza de herramientas |
-| Aprobar / Rechazar | Resuelve el plan que está esperando revisión humana |
+| Nueva conversación | Limpia el contexto operativo |
+| Actualizar claves | Recupera las credenciales de la cuenta |
+| Generar API key | Solicita una nueva credencial |
+| Cambiar contraseña | Actualiza la contraseña de la cuenta |
+| Aportar coordenadas | Facilita una ubicación voluntaria |
+| Adjuntar imagen | Incorpora una fotografía a la consulta |
+| Mostrar mapas | Activa la representación geográfica |
+| Mostrar diagnóstico | Presenta información técnica pública |
+| Actualizar historial | Recupera conversaciones autorizadas |
 
-El contador de turnos es un límite de uso del hilo. Aprobar o rechazar el plan no se considera una pregunta nueva.
+Al iniciar una nueva conversación se conserva la credencial activa.
 
-## 8. Si no obtienes respuesta
+El backend genera el identificador de conversación cuando corresponde.
 
-**Falta la clave Gemini.** Revisa el archivo `.env`, su nombre y que `GEMINI_API_KEY` tenga un valor válido.
+El máximo de turnos por conversación es de seis.
 
-**No se encuentra ChromaDB o el índice está vacío.** Reconstruye el índice según el apartado 2. Si cambiaste de modelo o dimensiones de embeddings, regenera también los artefactos.
+## 10. Cuotas
 
-**Límite de cuota, red o error del proveedor.** El sistema depende de Gemini y de servicios externos. Reintentar repetidamente no resuelve una cuota agotada; revisa tu acceso al proveedor.
+| Periodo | Free | User |
+|---|---:|---:|
+| Minuto | 2 | 5 |
+| Hora | 10 | 20 |
+| Día | 30 | 45 |
 
-**La API de puntos limpios no responde.** La herramienta puede recurrir al corpus local e indicarlo en la fuente. Eso no convierte los datos locales en mediciones o horarios en directo.
+Existe además un límite general de peticiones HTTP.
 
-**La conversación está bloqueada.** Puede haber un plan pendiente, haberse aprobado ya, haberse alcanzado el límite de turnos o existir un error técnico. Revisa el aviso y utiliza los botones HITL o **Nueva conversación** según corresponda.
+Cuando se agota una cuota, el consumidor debe respetar el tiempo
+de espera comunicado por el backend.
 
-**La aplicación no sabe qué contenedor corresponde.** A veces la fuente no permite identificar un material o un destino concreto. Reformula la pregunta indicando el tipo de objeto, su composición y cualquier característica relevante; el sistema no debe completar vacíos inventando información.
+## 11. Errores habituales
 
-## 9. Uso desde la terminal
+### Credencial inválida
 
-No necesitas Streamlit para comprobar el núcleo del proyecto.
+Comprobar la API key o iniciar sesión nuevamente.
+
+### Permisos insuficientes
+
+Seleccionar una credencial autorizada para la operación.
+
+### Límite de peticiones alcanzado
+
+Esperar el tiempo indicado por el servicio.
+
+### Tiempo de ejecución superado
+
+No repetir inmediatamente la petición.
+
+Si el estado operativo no puede confirmarse, iniciar una nueva
+conversación y consultar el historial autorizado.
+
+### Backend indisponible
+
+Comprobar la conexión y el health check:
+
+https://reciclatia-api.onrender.com/health
+
+El servicio gratuito de Render puede necesitar un arranque en frío
+después de un periodo de inactividad.
+
+### Conversación bloqueada
+
+Puede existir una propuesta pendiente de aprobación, haberse agotado
+los turnos o haberse perdido el estado operativo.
+
+### Sesión invalidada
+
+Iniciar sesión nuevamente. Los reinicios del backend pueden invalidar
+las sesiones almacenadas en memoria.
+
+## 12. Uso avanzado mediante Swagger
+
+Abrir:
+
+https://reciclatia-api.onrender.com/docs
+
+Utilizar Authorize para introducir una API key válida.
+
+Los endpoints de consulta, aprobación e historial permiten utilizar
+el producto directamente mediante HTTP.
+
+La documentación OpenAPI incluye los modelos de entrada y salida,
+los mecanismos de autenticación y los errores previstos.
+
+## 13. Uso del núcleo desde terminal
+
+La CLI mantiene las funcionalidades desarrolladas en los proyectos
+anteriores.
+
+Requiere configurar el entorno local y las credenciales de Gemini
+cuando la operación utilice sus servicios.
 
 ```bash
-# Buscar fragmentos relevantes
 python main.py rag query "¿Dónde tiro una botella de plástico?"
 
-# Recibir una respuesta documental con fuentes
 python main.py rag ask "¿Dónde tiro una botella de plástico?"
 
-# Abrir la demo multiagente y decidir manualmente
 python main.py agente demo "¿Dónde van las pilas?"
 
-# Mantener una conversación con el agente
 python main.py agente interactivo --max-turns 6 --max-steps 4
 ```
 
-En el modo interactivo funcionan `aprobar`, `rechazar`, `/estado`, `/traza`, `/nuevo`, `/ayuda` y `/salir`. Para facilitar coordenadas en ese modo, utiliza `/ubicacion LAT LON`; `/sin-ubicacion` las retira. Para preparar una foto, `/imagen assets/archivo.jpg`; `/sin-imagen` la cancela. Los comandos y sus rutas se comprueban desde Python.
+El modo interactivo proporciona comandos como /ayuda, /estado,
+/traza y /nuevo, además de aprobar y rechazar.
 
-También puedes pasar los datos a una demo directamente:
+La CLI no sustituye al recorrido autenticado y persistente de la API.
 
-```bash
-python main.py agente demo "Busca puntos limpios cercanos" \
-  --latitud 40.4168 --longitud -3.7038
+## 14. Alcance y limitaciones
 
-python main.py agente demo "Identifica el objeto de la foto" \
-  --imagen assets/capsula.jpg
-```
+ReciclaTÍA utiliza información documental relativa a Madrid ciudad.
 
-## 10. Alcance de la información
+No garantiza que una instalación esté abierta, no realiza actuaciones
+municipales y no extrapola automáticamente las reglas de reciclaje
+a otros municipios.
 
-ReciclaTIA cubre **Madrid ciudad** con las fuentes incorporadas al proyecto. No debe usarse para atribuir reglas de reciclaje a otros municipios. No identifica objetos con certeza a partir de todas las fotografías, no informa de incidencias en tiempo real y no ejecuta recogidas, reservas, solicitudes ni cambios en sistemas municipales.
-
-Si quieres profundizar en el diseño, los documentos de `specs/` explican el RAG, el grafo, los contratos de las herramientas, el estado y las pruebas.
+Las respuestas pueden incluir limitaciones y advertencias cuando
+la evidencia documental o visual sea insuficiente.
