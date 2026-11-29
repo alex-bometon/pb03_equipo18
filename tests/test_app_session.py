@@ -19,10 +19,12 @@ from api.schemas import (
     ApproveIn,
     AskIn,
     AskOut,
+    ConversationOut,
     ErrorOut,
     FuenteOut,
     GeografiaOut,
     LoginOut,
+    MessageOut,
     PuntoLimpioOut,
     UbicacionIn,
     UserOut,
@@ -2256,3 +2258,471 @@ def test_hitl_decision_contraria(
     assert hitl_pendiente["rt_estado"] == propuesta
     assert hitl_pendiente["rt_hilo_disponible"] is False
     assert hitl_pendiente["rt_mensajes"][0]["decision"] is None
+
+
+
+# =========================================================
+# HISTORIAL PERSISTENTE
+# =========================================================
+
+
+@pytest.fixture
+def conversacion_historica(clave_registrada):
+    """Proporciona una conversación persistida."""
+    return ConversationOut(
+        thread_id=THREAD_ID,
+        api_key_id=str(clave_registrada.id),
+        created_at=datetime(
+            2026, 1, 1, 10, 0,
+            tzinfo=timezone.utc,
+        ),
+    )
+
+
+@pytest.fixture
+def mensajes_persistidos():
+    """Proporciona los mensajes de una conversación SQL."""
+    return [
+        MessageOut(
+            role="user",
+            content="¿Dónde tiro las pilas?",
+            created_at=datetime(
+                2026, 1, 1, 10, 0,
+                tzinfo=timezone.utc,
+            ),
+        ),
+        MessageOut(
+            role="assistant",
+            content="Deposítalas en un punto autorizado.",
+            created_at=datetime(
+                2026, 1, 1, 10, 1,
+                tzinfo=timezone.utc,
+            ),
+        ),
+    ]
+
+
+
+@pytest.mark.parametrize(
+    "modo, role, permitido",
+    [
+        ("anonimo", ApiKeyRole.FREE, False),
+        ("original", ApiKeyRole.FREE, False),
+        ("original", ApiKeyRole.USER, True),
+        ("original", ApiKeyRole.ADMIN, True),
+    ],
+)
+def test_credenciales_historial_original(
+    sesion,
+    modo,
+    role,
+    permitido,
+):
+    sesion.update({
+        "rt_modo_acceso": modo,
+        "rt_api_key": "clave-ficticia",
+        "rt_rol": role,
+    })
+
+    resultado = app._credenciales_historial()
+
+    if permitido:
+        assert resultado == {
+            "api_key": "clave-ficticia",
+        }
+
+    else:
+        assert resultado is None
+
+
+def test_historial_sin_identidad(sesion):
+    assert app._credenciales_historial() is None
+
+
+def test_historial_cuenta_sin_clave(cuenta_autenticada):
+    assert app._credenciales_historial() is None
+
+
+@pytest.mark.parametrize(
+    "role, activa",
+    [
+        (ApiKeyRole.FREE, True),
+        (ApiKeyRole.FREE, False),
+        (ApiKeyRole.USER, True),
+        (ApiKeyRole.USER, False),
+    ],
+)
+def test_historial_cuenta_con_clave(
+    cuenta_con_clave,
+    clave_registrada,
+    role,
+    activa,
+):
+    clave = clave_registrada.model_copy(update={
+        "role": role,
+        "is_active": activa,
+    })
+
+    cuenta_con_clave["rt_api_keys"] = [clave]
+    cuenta_con_clave["rt_rol"] = role
+
+    assert app._credenciales_historial() == {
+        "session_token": "token-ficticio",
+        "api_key_id": clave.id,
+    }
+
+
+def test_historial_clave_eliminada(
+    cuenta_con_clave,
+    clave_registrada,
+):
+    clave = clave_registrada.model_copy(update={
+        "is_active": False,
+        "deleted_at": datetime(
+            2026, 1, 2,
+            tzinfo=timezone.utc,
+        ),
+    })
+
+    cuenta_con_clave["rt_api_keys"] = [clave]
+
+    assert app._credenciales_historial() is None
+
+
+
+def test_actualizar_historial_cuenta(
+    cuenta_con_clave,
+    cliente,
+    conversacion_historica,
+    clave_registrada,
+):
+    cliente.list_key_threads.return_value = [
+        conversacion_historica,
+    ]
+
+    resultado = app._actualizar_historial(cliente)
+
+    assert resultado == [conversacion_historica]
+    assert cuenta_con_clave["rt_historial"] == resultado
+
+    cliente.list_key_threads.assert_called_once_with(
+        api_key_id=clave_registrada.id,
+        session_token="token-ficticio",
+    )
+
+    cliente.list_threads.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "role",
+    [ApiKeyRole.USER, ApiKeyRole.ADMIN],
+)
+def test_actualizar_historial_original(
+    sesion,
+    cliente,
+    conversacion_historica,
+    role,
+):
+    sesion.update({
+        "rt_modo_acceso": "original",
+        "rt_api_key": "clave-ficticia",
+        "rt_rol": role,
+    })
+
+    cliente.list_threads.return_value = [
+        conversacion_historica,
+    ]
+
+    app._actualizar_historial(cliente)
+
+    cliente.list_threads.assert_called_once_with(
+        api_key="clave-ficticia",
+    )
+
+    cliente.list_key_threads.assert_not_called()
+
+
+def test_actualizar_historial_vacio(
+    cuenta_con_clave,
+    cliente,
+):
+    cliente.list_key_threads.return_value = []
+
+    assert app._actualizar_historial(cliente) == []
+    assert cuenta_con_clave["rt_historial_hilo"] is None
+    assert cuenta_con_clave["rt_historial_mensajes"] == []
+
+
+def test_actualizar_historial_no_autorizado(
+    cuenta_anonima,
+    cliente,
+):
+    with pytest.raises(ValueError):
+        app._actualizar_historial(cliente)
+
+    cliente.list_threads.assert_not_called()
+    cliente.list_key_threads.assert_not_called()
+
+
+def test_historial_clave_incompatible(
+    cuenta_con_clave,
+    cliente,
+    conversacion_historica,
+):
+    ajena = conversacion_historica.model_copy(update={
+        "api_key_id": (
+            "550e8400-e29b-41d4-a716-446655440099"
+        ),
+    })
+
+    cliente.list_key_threads.return_value = [ajena]
+
+    with pytest.raises(RespuestaIncompatible):
+        app._actualizar_historial(cliente)
+
+    assert cuenta_con_clave["rt_historial"] == []
+
+
+
+def test_consultar_historial_cuenta(
+    cuenta_con_clave,
+    cliente,
+    clave_registrada,
+    conversacion_historica,
+    mensajes_persistidos,
+):
+    cliente.get_key_thread.return_value = (
+        conversacion_historica
+    )
+
+    cliente.get_key_thread_messages.return_value = (
+        mensajes_persistidos
+    )
+
+    app._consultar_historial(
+        cliente,
+        UUID(THREAD_ID),
+    )
+
+    credenciales = {
+        "thread_id": UUID(THREAD_ID),
+        "api_key_id": clave_registrada.id,
+        "session_token": "token-ficticio",
+    }
+
+    cliente.get_key_thread.assert_called_once_with(
+        **credenciales,
+    )
+
+    cliente.get_key_thread_messages.assert_called_once_with(
+        **credenciales,
+    )
+
+    assert cuenta_con_clave["rt_historial_hilo"] == (
+        conversacion_historica
+    )
+
+    assert cuenta_con_clave["rt_historial_mensajes"] == (
+        mensajes_persistidos
+    )
+
+
+def test_consultar_historial_original(
+    sesion,
+    cliente,
+    conversacion_historica,
+    mensajes_persistidos,
+):
+    sesion.update({
+        "rt_modo_acceso": "original",
+        "rt_api_key": "clave-ficticia",
+        "rt_rol": ApiKeyRole.USER,
+    })
+
+    cliente.get_thread.return_value = (
+        conversacion_historica
+    )
+
+    cliente.get_thread_messages.return_value = (
+        mensajes_persistidos
+    )
+
+    app._consultar_historial(
+        cliente,
+        UUID(THREAD_ID),
+    )
+
+    cliente.get_thread.assert_called_once_with(
+        UUID(THREAD_ID),
+        api_key="clave-ficticia",
+    )
+
+    cliente.get_thread_messages.assert_called_once_with(
+        UUID(THREAD_ID),
+        api_key="clave-ficticia",
+    )
+
+    assert sesion["rt_historial_mensajes"] == (
+        mensajes_persistidos
+    )
+
+
+def test_historial_no_modifica_conversacion_activa(
+    cuenta_con_clave,
+    cliente,
+    propuesta,
+    conversacion_historica,
+    mensajes_persistidos,
+):
+    app._actualizar_estado(propuesta)
+    app._registrar_respuesta(propuesta)
+
+    mensajes_activos = list(
+        cuenta_con_clave["rt_mensajes"]
+    )
+
+    cliente.get_key_thread.return_value = (
+        conversacion_historica
+    )
+
+    cliente.get_key_thread_messages.return_value = (
+        mensajes_persistidos
+    )
+
+    app._consultar_historial(
+        cliente,
+        UUID(THREAD_ID),
+    )
+
+    assert cuenta_con_clave["rt_thread_id"] == THREAD_ID
+    assert cuenta_con_clave["rt_estado"] == propuesta
+    assert cuenta_con_clave["rt_mensajes"] == mensajes_activos
+
+    assert app._puede_resolver_hitl() is True
+
+
+def test_historial_detalle_incompatible(
+    cuenta_con_clave,
+    cliente,
+    conversacion_historica,
+):
+    cliente.get_key_thread.return_value = (
+        conversacion_historica.model_copy(update={
+            "thread_id": (
+                "550e8400-e29b-41d4-a716-446655440099"
+            ),
+        })
+    )
+
+    with pytest.raises(RespuestaIncompatible):
+        app._consultar_historial(
+            cliente,
+            UUID(THREAD_ID),
+        )
+
+    cliente.get_key_thread_messages.assert_not_called()
+
+    assert cuenta_con_clave["rt_historial_hilo"] is None
+
+
+def test_historial_fallo_recuperacion_mensajes(
+    cuenta_con_clave,
+    cliente,
+    conversacion_historica,
+):
+    cliente.get_key_thread.return_value = (
+        conversacion_historica
+    )
+
+    cliente.get_key_thread_messages.side_effect = (
+        ErrorTransporte(timeout=True)
+    )
+
+    with pytest.raises(ErrorTransporte):
+        app._consultar_historial(
+            cliente,
+            UUID(THREAD_ID),
+        )
+
+    assert cuenta_con_clave["rt_historial_hilo"] is None
+    assert cuenta_con_clave["rt_historial_mensajes"] == []
+
+
+
+def test_error_historial_no_bloquea_hilo(
+    cuenta_con_clave,
+    propuesta,
+    conversacion_historica,
+):
+    app._actualizar_estado(propuesta)
+
+    cuenta_con_clave["rt_historial"] = [
+        conversacion_historica,
+    ]
+
+    app._gestionar_error_historial(
+        ErrorTransporte(timeout=True),
+    )
+
+    assert cuenta_con_clave["rt_historial"] == []
+    assert cuenta_con_clave["rt_hilo_disponible"] is True
+    assert cuenta_con_clave["rt_estado"] == propuesta
+
+    assert app._puede_resolver_hitl() is True
+
+
+def test_error_historial_sesion_caducada(
+    cuenta_con_clave,
+):
+    error = ErrorHTTP(
+        401,
+        ErrorOut(
+            code=ErrorCode.SESSION_EXPIRED,
+            message="Sesión caducada.",
+            request_id=(
+                "550e8400-e29b-41d4-a716-446655440010"
+            ),
+        ),
+    )
+
+    app._gestionar_error_historial(error)
+
+    assert cuenta_con_clave["rt_session_token"] is None
+    assert cuenta_con_clave["rt_usuario"] is None
+    assert cuenta_con_clave["rt_api_key_id"] is None
+    assert cuenta_con_clave["rt_historial"] == []
+
+
+
+def test_etiqueta_conversacion(conversacion_historica):
+    etiqueta = app._etiqueta_conversacion(
+        conversacion_historica
+    )
+
+    assert "01/01/2026" in etiqueta
+    assert "10:00 UTC" in etiqueta
+    assert THREAD_ID[:8] in etiqueta
+
+
+def test_mostrar_mensajes_persistidos(
+    interfaz,
+    mensajes_persistidos,
+):
+    app._mostrar_mensajes_persistidos(
+        mensajes_persistidos,
+    )
+
+    assert interfaz["chat_message"].call_count == 2
+
+    for mensaje in mensajes_persistidos:
+        interfaz["markdown"].assert_any_call(
+            mensaje.content,
+            unsafe_allow_html=False,
+        )
+
+
+def test_mostrar_historial_sin_mensajes(interfaz):
+    app._mostrar_mensajes_persistidos([])
+
+    interfaz["info"].assert_called_once()
+    interfaz["chat_message"].assert_not_called()

@@ -43,7 +43,9 @@ from api.schemas import (
     ApproveIn,
     AskIn,
     AskOut,
+    ConversationOut,
     LoginIn,
+    MessageOut,
     PasswordChangeIn,
     RegisterIn,
     UbicacionIn,
@@ -135,13 +137,12 @@ def _limpiar_contexto() -> None:
         "rt_usar_ubicacion": False,
         "rt_latitud": None,
         "rt_longitud": None,
-        "rt_historial": [],
-        "rt_historial_hilo": None,
-        "rt_historial_mensajes": [],
         "rt_aviso": None,
     })
 
     st.session_state["rt_version_imagen"] += 1
+
+    _limpiar_historial()
 
 
 def _nueva_conversacion() -> None:
@@ -493,6 +494,132 @@ def _credenciales_asistente() -> dict[str, str | UUID] | None:
 
 
 # =========================================================
+# HISTORIAL PERSISTENTE
+# =========================================================
+
+
+def _credenciales_historial() -> dict[str, str | UUID] | None:
+    """Determina las credenciales de consulta del historial."""
+    sesion = st.session_state
+    modo = sesion["rt_modo_acceso"]
+
+    if modo == "original":
+        api_key = sesion["rt_api_key"]
+
+        if api_key and sesion["rt_rol"] in {ApiKeyRole.USER, ApiKeyRole.ADMIN}:
+            return {"api_key": api_key}
+
+    elif modo == "sesion":
+        token = sesion["rt_session_token"]
+        clave = _clave_seleccionada()
+
+        if (
+            token
+            and clave is not None
+            and clave.deleted_at is None
+            and clave.role in {ApiKeyRole.FREE, ApiKeyRole.USER}
+        ):
+            return {
+                "session_token": token,
+                "api_key_id": clave.id,
+            }
+
+    return None
+
+
+def _limpiar_historial() -> None:
+    """Elimina los resultados locales del historial persistente."""
+    st.session_state.update({
+        "rt_historial": [],
+        "rt_historial_hilo": None,
+        "rt_historial_mensajes": [],
+    })
+
+
+def _actualizar_historial(
+    cliente: ApiClient,
+) -> list[ConversationOut]:
+    """Recupera las conversaciones autorizadas por el backend."""
+    credenciales = _credenciales_historial()
+
+    _limpiar_historial()
+
+    if credenciales is None:
+        raise ValueError("No tienes acceso al historial.")
+
+    if "api_key" in credenciales:
+        conversaciones = cliente.list_threads(
+            **credenciales,
+        )
+
+    else:
+        conversaciones = cliente.list_key_threads(
+            **credenciales,
+        )
+
+        if any(
+            UUID(conversacion.api_key_id)
+            != credenciales["api_key_id"]
+            for conversacion in conversaciones
+        ):
+            raise RespuestaIncompatible(200)
+
+    st.session_state["rt_historial"] = conversaciones
+
+    return conversaciones
+
+
+def _consultar_historial(
+    cliente: ApiClient,
+    thread_id: UUID,
+) -> None:
+    """Recupera una conversación histórica en modo de lectura."""
+    sesion = st.session_state
+    credenciales = _credenciales_historial()
+
+    sesion["rt_historial_hilo"] = None
+    sesion["rt_historial_mensajes"] = []
+
+    if credenciales is None:
+        raise ValueError("No tienes acceso al historial.")
+
+    if "api_key" in credenciales:
+        conversacion = cliente.get_thread(
+            thread_id,
+            **credenciales,
+        )
+
+    else:
+        conversacion = cliente.get_key_thread(
+            thread_id=thread_id,
+            **credenciales,
+        )
+
+        if (
+            UUID(conversacion.api_key_id)
+            != credenciales["api_key_id"]
+        ):
+            raise RespuestaIncompatible(200)
+
+    if UUID(conversacion.thread_id) != thread_id:
+        raise RespuestaIncompatible(200)
+
+    if "api_key" in credenciales:
+        mensajes = cliente.get_thread_messages(
+            thread_id,
+            **credenciales,
+        )
+
+    else:
+        mensajes = cliente.get_key_thread_messages(
+            thread_id=thread_id,
+            **credenciales,
+        )
+
+    sesion["rt_historial_hilo"] = conversacion
+    sesion["rt_historial_mensajes"] = mensajes
+
+# =========================================================
 # PRESENTACIÓN DE ERRORES
 # =========================================================
 
@@ -627,6 +754,30 @@ def _gestionar_error_operativo(error: ErrorCliente) -> None:
         )
 
     sesion["rt_aviso"] = ("error", mensaje)
+
+
+def _gestionar_error_historial(error: ErrorCliente) -> None:
+    """Gestiona los errores de lectura del historial persistente."""
+    _limpiar_historial()
+
+    if isinstance(error, ErrorHTTP):
+        codigo = error.error.code
+
+        if codigo in {
+            ErrorCode.INVALID_SESSION,
+            ErrorCode.SESSION_EXPIRED,
+            ErrorCode.USER_INACTIVE,
+            ErrorCode.INVALID_API_KEY,
+            ErrorCode.API_KEY_INACTIVE,
+            ErrorCode.API_KEY_NOT_FOUND,
+        }:
+            _gestionar_error_operativo(error)
+            return
+
+    st.session_state["rt_aviso"] = (
+        "error",
+        _mensaje_error_cliente(error),
+    )
 
 
 # =========================================================
@@ -1583,6 +1734,139 @@ def _mostrar_chat() -> None:
 
             if registro["geografia"]:
                 _mostrar_geografia(registro["geografia"])
+
+
+def _etiqueta_conversacion(
+    conversacion: ConversationOut,
+) -> str:
+    """Construye una referencia visual de la conversación."""
+    fecha = conversacion.created_at.strftime(
+        "%d/%m/%Y · %H:%M UTC"
+    )
+
+    return (
+        f"{fecha} · "
+        f"{conversacion.thread_id[:8]}"
+    )
+
+
+def _mostrar_mensajes_persistidos(
+    mensajes: list[MessageOut],
+) -> None:
+    """Representa los mensajes SQL sin reconstruir el estado."""
+    if not mensajes:
+        st.info(
+            "Esta conversación todavía no contiene "
+            "turnos persistidos."
+        )
+        return
+
+    for mensaje in mensajes:
+        rol = mensaje.role.value
+
+        with st.chat_message(
+            rol,
+            avatar="♻️" if rol == "assistant" else "👤",
+        ):
+            st.markdown(
+                mensaje.content,
+                unsafe_allow_html=False,
+            )
+
+            st.caption(
+                mensaje.created_at.strftime(
+                    "%d/%m/%Y · %H:%M:%S UTC"
+                )
+            )
+
+
+
+def _mostrar_historial_persistente(cliente: ApiClient) -> None:
+    """Presenta la consulta autorizada del historial SQL."""
+    if _credenciales_historial() is None:
+        return
+
+    sesion = st.session_state
+
+    with st.expander("Historial de conversaciones"):
+        st.caption(
+            "Historial persistente de solo lectura. "
+            "No modifica la conversación activa."
+        )
+
+        if st.button(
+            "Actualizar historial",
+            key="rt_actualizar_historial",
+            use_container_width=True,
+        ):
+            try:
+                _actualizar_historial(cliente)
+
+            except ErrorCliente as error:
+                _gestionar_error_historial(error)
+                st.rerun()
+
+        conversaciones = sesion["rt_historial"]
+
+        if not conversaciones:
+            st.info(
+                "No hay conversaciones cargadas. "
+                "Actualiza el historial para consultarlas."
+            )
+            return
+
+        opciones = {
+            conversacion.thread_id: conversacion
+            for conversacion in conversaciones
+        }
+
+        with st.form("rt_form_historial"):
+            identificador = st.selectbox(
+                "Conversación",
+                options=list(opciones),
+                index=None,
+                format_func=lambda valor: (
+                    _etiqueta_conversacion(opciones[valor])
+                ),
+                placeholder="Selecciona una conversación",
+            )
+
+            enviado = st.form_submit_button(
+                "Consultar conversación",
+                use_container_width=True,
+            )
+
+        if enviado:
+            if identificador is None:
+                st.error("Selecciona una conversación.")
+
+            else:
+                try:
+                    _consultar_historial(cliente, UUID(identificador))
+
+                except ErrorCliente as error:
+                    _gestionar_error_historial(error)
+                    st.rerun()
+
+        conversacion = sesion["rt_historial_hilo"]
+
+        if conversacion is None:
+            return
+
+        st.divider()
+
+        st.markdown("#### Conversación seleccionada")
+
+        st.text(conversacion.thread_id)
+
+        st.caption(_etiqueta_conversacion(conversacion))
+
+        _mostrar_mensajes_persistidos(sesion["rt_historial_mensajes"])
+
+        st.caption(
+            "El historial puede diferir del chat de sesión. "
+            "Solo contiene los mensajes persistidos por el backend."
+        )
 
 
 def _mostrar_diagnostico(estado: AskOut | None) -> None:
