@@ -6,16 +6,29 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from typing import TypeVar
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Event, Lock
 from uuid import UUID
 import logging
 from contextvars import copy_context
 
-from api.schemas import AskOut, UbicacionIn
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import Session
+
+from api.auth_service import translate_db_error
+from api.schemas import AskIn, AskOut, UbicacionIn
 from api.error_catalog import ErrorCode
 from api.errors import ApiError
 from api.images import imagen_temporal
-from src.state import ESTADOS_IDENTIFICACION_IMAGEN, IdentificacionImagen
+from config import MAX_TURNS_LIMIT
+from src import db
+from src.agent import nuevo_thread_id, obtener_estado_hilo, procesar_turno
+from src.state import (
+    ESTADOS_IDENTIFICACION_IMAGEN,
+    EstadoProducto,
+    IdentificacionImagen,
+    crear_estado_producto,
+)
 from src.tools.describir_imagen import identificar_imagen
 from src.domain import es_consulta_programacion, evaluar_ambito
 from src.generation_validation import MENSAJE_ABSTENCION
@@ -28,8 +41,16 @@ from src.rag_intents import (
     es_horario_movil_sin_ubicacion,
     requiere_antecedente,
 )
+from src.agent import (
+    aprobar_plan,
+    nuevo_thread_id,
+    obtener_estado_hilo,
+    procesar_turno,
+)
 from src.observability import registrar_evento
+from src.input_validation import validar_pregunta
 from api.config import ApiSettings
+from api.mappers import to_ask_out
 from api.rate_limit import (
     SlidingWindowLog,
     reservar_cuota_comercial,
@@ -211,6 +232,7 @@ class EjecutorAsistente:
         *,
         thread_id: UUID,
         contexto_cuota: AuthContext | None,
+        al_admitir: Callable[[], None] | None = None,
     ) -> T:
         """Admite una tarea y devuelve su resultado dentro del plazo."""
         recursos.enter_context(self._admision.reservar_capacidad())
@@ -235,9 +257,17 @@ class EjecutorAsistente:
             reloj=self._reloj,
         )
 
+        registro_completado = Event()
+        registro_correcto = False
+
         def ejecutar_tarea() -> T:
-            """Registra la finalización real de la tarea."""
+            """Espera la confirmación y ejecuta la tarea admitida."""
             try:
+                registro_completado.wait()
+
+                if not registro_correcto:
+                    raise ApiError(ErrorCode.INTERNAL_SERVER_ERROR)
+
                 presupuesto.comprobar_vigencia()
 
                 return tarea(presupuesto)
@@ -273,12 +303,21 @@ class EjecutorAsistente:
 
             raise
 
-        registrar_evento(
-            "execution_admitted",
-            thread_id=thread_id,
-        )
-
         try:
+            try:
+                registrar_evento(
+                    "execution_admitted",
+                    thread_id=thread_id,
+                )
+
+                if al_admitir is not None:
+                    al_admitir()
+
+                registro_correcto = True
+
+            finally:
+                registro_completado.set()
+
             terminados, _ = wait(
                 (futuro,),
                 timeout=presupuesto.restante(),
@@ -522,3 +561,422 @@ def identificar_entrada_visual(
         )
 
     raise RuntimeError("Estado de identificación visual inválido.")
+
+def validar_resultado_agente(
+    estado: EstadoProducto,
+    *,
+    thread_id: UUID,
+    turnos_esperados: int,
+    aprobado_esperado: bool | None,
+) -> AskOut:
+    """Valida el resultado del agente y su coherencia operativa."""
+    try:
+        resultado = to_ask_out(estado)
+
+        if resultado.thread_id != str(thread_id):
+            raise ValueError("Identificador de conversación inesperado.")
+
+        if resultado.turnos_consumidos != turnos_esperados:
+            raise ValueError("Contador de turnos inesperado.")
+
+        if resultado.plan_aprobado is not aprobado_esperado:
+            raise ValueError("Decisión HITL inesperada.")
+
+    except (RuntimeError, ValueError, TypeError, KeyError):
+        registrar_evento(
+            "agent_result_invalid",
+            nivel=logging.ERROR,
+            thread_id=thread_id,
+            error_code=ErrorCode.INTERNAL_SERVER_ERROR.value,
+        )
+
+        raise ApiError(
+            ErrorCode.INTERNAL_SERVER_ERROR,
+        ) from None
+
+    return resultado
+
+
+def extraer_turno_resuelto(
+    resultado: AskOut,
+    estado: EstadoProducto | None,
+) -> tuple[int, str, str] | None:
+    """Extrae los mensajes correspondientes a un turno resuelto."""
+    try:
+        if estado is None:
+            if (
+                resultado.pendiente_hitl
+                or resultado.plan_aprobado is not None
+            ):
+                raise ValueError("Resultado sin estado operativo.")
+
+            return None
+
+        if to_ask_out(estado) != resultado:
+            raise ValueError("Resultado y estado inconsistentes.")
+
+        if resultado.pendiente_hitl:
+            return None
+
+        historial = estado["historial_turnos"]
+
+        if not isinstance(historial, list) or not historial:
+            raise ValueError("Historial de turnos inválido.")
+
+        registro = historial[-1]
+
+        if registro["aprobado"] is not resultado.plan_aprobado:
+            raise ValueError("Decisión HITL inconsistente.")
+
+        pregunta = validar_pregunta(registro["pedido"])
+
+        if pregunta != estado["pedido_original"]:
+            raise ValueError("Pregunta original inconsistente.")
+
+        respuesta = estado["respuesta"]
+
+        if resultado.plan_aprobado is True:
+            if registro["respuesta"] != respuesta:
+                raise ValueError("Respuesta aprobada inconsistente.")
+
+        return (
+            resultado.turnos_consumidos,
+            pregunta,
+            respuesta,
+        )
+
+    except (RuntimeError, ValueError, TypeError, KeyError):
+        registrar_evento(
+            "resolved_turn_invalid",
+            nivel=logging.ERROR,
+            thread_id=resultado.thread_id,
+            error_code=ErrorCode.INTERNAL_SERVER_ERROR.value,
+        )
+
+        raise ApiError(
+            ErrorCode.INTERNAL_SERVER_ERROR,
+        ) from None
+
+
+def recuperar_estado_operativo(
+    thread_id: UUID,
+    admision: ControlAdmision,
+) -> EstadoProducto:
+    """Recupera el checkpoint de una conversación autorizada."""
+    try:
+        estado = obtener_estado_hilo(str(thread_id))
+
+        if estado is None:
+            raise RuntimeError("Checkpoint inexistente.")
+
+        resultado = to_ask_out(estado)
+
+        if resultado.thread_id != str(thread_id):
+            raise ValueError("Identificador de hilo inconsistente.")
+
+        max_turns = estado["max_turns"]
+
+        if (
+            type(max_turns) is not int
+            or not 1 <= max_turns <= MAX_TURNS_LIMIT
+            or resultado.turnos_consumidos > max_turns
+        ):
+            raise ValueError("Límites de conversación inconsistentes.")
+
+        if not isinstance(estado["contexto_revision"], str):
+            raise ValueError("Contexto de revisión inválido.")
+
+    except (RuntimeError, ValueError, TypeError, KeyError):
+        admision.invalidar_hilo(thread_id)
+
+        raise ApiError(
+            ErrorCode.THREAD_STATE_LOST,
+        ) from None
+
+    return estado
+
+
+def validar_nuevo_turno(estado: EstadoProducto) -> None:
+    """Comprueba si la conversación admite una nueva consulta."""
+    if estado["done"]:
+        raise ApiError(ErrorCode.THREAD_CLOSED)
+
+    if estado["pendiente_hitl"]:
+        raise ApiError(ErrorCode.PENDING_APPROVAL)
+
+    if estado["turnos_consumidos"] >= estado["max_turns"]:
+        raise ApiError(ErrorCode.TURN_LIMIT_REACHED)
+    
+
+def validar_decision_hitl(
+    estado: EstadoProducto,
+    approval_id: str,
+) -> None:
+    """Comprueba que la decisión corresponde a la propuesta vigente."""
+    if not estado["pendiente_hitl"]:
+        raise ApiError(ErrorCode.NO_PENDING_APPROVAL)
+
+    if estado["approval_id"] != approval_id:
+        raise ApiError(ErrorCode.STALE_APPROVAL)
+    
+
+def ejecutar_consulta_admitida(
+    tarea: Callable[[UUID, PresupuestoEjecucion], T],
+    recursos: ExitStack,
+    *,
+    estado: EstadoProducto | None,
+    contexto: AuthContext,
+    admision: ControlAdmision,
+    ejecutor: EjecutorAsistente,
+    al_admitir: Callable[[], None] | None = None,
+) -> tuple[UUID, T]:
+    """Reserva la identidad operativa y admite una consulta costosa."""
+    if estado is None:
+        thread_id = UUID(nuevo_thread_id())
+
+        recursos.enter_context(admision.reservar_hilo(thread_id))
+
+    else:
+        thread_id = UUID(estado["thread_id"])
+
+    resultado = ejecutor.ejecutar(
+        lambda presupuesto: tarea(thread_id, presupuesto),
+        recursos,
+        thread_id=thread_id,
+        contexto_cuota=contexto,
+        al_admitir=al_admitir,
+    )
+
+    return thread_id, resultado
+
+
+def identificar_imagen_admitida(
+    imagen_adaptada: tuple[bytes, str] | None,
+    *,
+    estado: EstadoProducto | None,
+    presupuesto: PresupuestoEjecucion,
+) -> IdentificacionImagen | AskOut | None:
+    """Identifica una imagen dentro del presupuesto de ejecución."""
+    if imagen_adaptada is None:
+        return None
+
+    presupuesto.comprobar_vigencia()
+
+    datos, formato = imagen_adaptada
+
+    identificacion = identificar_entrada_visual(
+        datos,
+        formato,
+        thread_id=(estado["thread_id"] if estado is not None else None),
+        turnos_consumidos=estado["turnos_consumidos"] if estado is not None else 0
+    )
+
+    presupuesto.comprobar_vigencia()
+
+    return identificacion
+
+
+def preparar_estado_ejecucion(
+    engine: Engine,
+    contexto: AuthContext,
+    thread_id: UUID,
+    *,
+    estado: EstadoProducto | None,
+    presupuesto: PresupuestoEjecucion,
+) -> EstadoProducto:
+    """Prepara el estado operativo y crea la conversación si procede."""
+    presupuesto.comprobar_vigencia()
+
+    if estado is not None:
+        return estado
+
+    api_key_id = contexto.api_key_id
+
+    if api_key_id is None:
+        raise ApiError(ErrorCode.API_KEY_REQUIRED)
+
+    try:
+        with Session(engine) as session:
+            db.create_conversation(session, thread_id, api_key_id)
+
+            session.commit()
+
+    except SQLAlchemyError as exc:
+        raise translate_db_error(exc) from None
+
+    presupuesto.comprobar_vigencia()
+
+    return crear_estado_producto(thread_id=str(thread_id))
+
+
+def resolver_hitl_worker(
+    estado: EstadoProducto,
+    thread_id: UUID,
+    *,
+    aprobado: bool,
+    approval_id: str,
+    presupuesto: PresupuestoEjecucion,
+    auto_aprobar: bool = False,
+) -> tuple[AskOut, EstadoProducto]:
+    """Resuelve una propuesta HITL dentro del presupuesto vigente."""
+    validar_decision_hitl(estado, approval_id)
+
+    turnos_esperados = estado["turnos_consumidos"]
+
+    presupuesto.comprobar_vigencia(modifica_checkpoint=True)
+
+    estado_resultante = aprobar_plan(
+        str(thread_id),
+        aprobado,
+        approval_id=approval_id,
+    )
+
+    presupuesto.comprobar_vigencia()
+
+    resultado = validar_resultado_agente(
+        estado_resultante,
+        thread_id=thread_id,
+        turnos_esperados=turnos_esperados,
+        aprobado_esperado=aprobado,
+    )
+
+    if auto_aprobar:
+        approval_id = resultado.approval_id
+
+        if approval_id is None:
+            raise ApiError(ErrorCode.INTERNAL_SERVER_ERROR)
+
+        return resolver_hitl_worker(
+            estado_resultante,
+            thread_id,
+            aprobado=True,
+            approval_id=approval_id,
+            presupuesto=presupuesto,
+        )
+
+    return resultado, estado_resultante
+
+
+def ejecutar_turno_worker(
+    engine: Engine,
+    contexto: AuthContext,
+    thread_id: UUID,
+    pregunta: str,
+    *,
+    estado: EstadoProducto | None,
+    presupuesto: PresupuestoEjecucion,
+    ubicacion: UbicacionIn | None = None,
+    max_steps: int | None = None,
+    imagen_adaptada: tuple[bytes, str] | None = None,
+    auto_aprobar: bool = False,
+) -> tuple[AskOut, EstadoProducto | None]:
+    """Ejecuta un turno admitido y resuelve HITL cuando procede."""
+    """Ejecuta un turno admitido hasta alcanzar una propuesta HITL."""
+    identificacion = identificar_imagen_admitida(
+        imagen_adaptada,
+        estado=estado,
+        presupuesto=presupuesto,
+    )
+
+    if isinstance(identificacion, AskOut):
+        return identificacion, None
+
+    estado_base = preparar_estado_ejecucion(
+        engine,
+        contexto,
+        thread_id,
+        estado=estado,
+        presupuesto=presupuesto,
+    )
+
+    turnos_esperados = estado_base["turnos_consumidos"] + 1
+
+    coordenadas = (
+        {
+            "latitud": ubicacion.latitud,
+            "longitud": ubicacion.longitud,
+        }
+        if ubicacion is not None
+        else None
+    )
+
+    presupuesto.comprobar_vigencia(modifica_checkpoint=True)
+
+    estado_resultante = procesar_turno(
+        estado_base,
+        pregunta,
+        str(thread_id),
+        max_steps=max_steps,
+        ubicacion=coordenadas,
+        identificacion_imagen=identificacion,
+    )
+
+    presupuesto.comprobar_vigencia()
+
+    resultado = validar_resultado_agente(
+        estado_resultante,
+        thread_id=thread_id,
+        turnos_esperados=turnos_esperados,
+        aprobado_esperado=None,
+    )
+
+    if auto_aprobar:
+        approval_id = resultado.approval_id
+
+        if approval_id is None:
+            raise ApiError(ErrorCode.INTERNAL_SERVER_ERROR)
+
+        return resolver_hitl_worker(
+            estado_resultante,
+            thread_id,
+            aprobado=True,
+            approval_id=approval_id,
+            presupuesto=presupuesto,
+        )
+
+    return resultado, estado_resultante
+
+
+def ejecutar_consulta_preparada(
+    engine: Engine,
+    contexto: AuthContext,
+    solicitud: AskIn,
+    pregunta: str,
+    recursos: ExitStack,
+    *,
+    estado: EstadoProducto | None,
+    respuesta: AskOut | None,
+    admision: ControlAdmision,
+    ejecutor: EjecutorAsistente,
+    imagen_adaptada: tuple[bytes, str] | None = None,
+    al_admitir: Callable[[], None] | None = None,
+) -> tuple[AskOut, EstadoProducto | None]:
+    """Resuelve una consulta preparada o admite su ejecución."""
+    if respuesta is not None:
+        if al_admitir is not None:
+            al_admitir()
+
+        return respuesta, None
+
+    _, resultado = ejecutar_consulta_admitida(
+        lambda hilo, presupuesto: ejecutar_turno_worker(
+            engine,
+            contexto,
+            hilo,
+            pregunta,
+            estado=estado,
+            auto_aprobar=solicitud.auto_aprobar,
+            presupuesto=presupuesto,
+            ubicacion=solicitud.ubicacion,
+            max_steps=solicitud.max_steps,
+            imagen_adaptada=imagen_adaptada,
+        ),
+        recursos,
+        estado=estado,
+        contexto=contexto,
+        admision=admision,
+        ejecutor=ejecutor,
+        al_admitir=al_admitir,
+    )
+
+    return resultado

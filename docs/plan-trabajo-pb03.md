@@ -277,26 +277,30 @@ La integración definitiva con FastAPI se realizará en la fase 08.
 
 ### Fase 08 — Integración de servicios y endpoints
 
-**Rama:** feature/api-agent-integration.
+**Rama:** feature/api-agent.
 
 **Dependencias:** fases 02 a 07.
 
-- [ ] Completar la capa de servicios.
-- [ ] Integrar autenticación, propiedad, admisión y estado operativo.
-- [ ] Integrar filtrado previo, identificación visual y ejecución de LangGraph.
-- [ ] Implementar consultas textuales y multimodales.
-- [ ] Integrar aprobación manual y automática.
-- [ ] Validar resultados, autorización final y persistencia.
-- [ ] Implementar historial y completar endpoints de cuenta y administración.
-- [ ] Implementar health check y ciclo de vida del backend.
-- [ ] Validar Swagger, contratos, errores e integración HTTP.
-- [ ] Ejecutar la regresión completa.
+- [x] Completar la capa de servicios.
+- [x] Integrar autenticación, propiedad, admisión y estado operativo.
+- [x] Integrar filtrado previo, identificación visual y ejecución de LangGraph.
+- [x] Implementar consultas textuales y multimodales.
+- [x] Integrar aprobación manual y automática.
+- [x] Validar resultados, autorización final y persistencia.
+- [x] Implementar historial y completar endpoints de cuenta y administración.
+- [x] Implementar health check y ciclo de vida del backend.
+- [x] Validar OpenAPI, contratos, errores e integración HTTP mediante pruebas automatizadas.
+- [x] Ejecutar la regresión completa.
 
-**Archivos:** api/service.py, api/main.py y dependencias de los componentes anteriores.
+**Archivos:** api/main.py, api/service.py, api/dependencies.py y componentes asociados.
 
-**Finalización:** API REST completa y operativa en local.
+**Resultado:** 28 operaciones HTTP implementadas y 2121 pruebas superadas en 16,44 segundos.
 
-**Referencias:** especificaciones 11 a 15.
+**Finalización:** API REST operativa en local y validación automatizada superada.
+
+**Referencias:** especificaciones 11 a 16.
+
+**Evidencias:** [Fase 08 — Integración HTTP](../entregables/evidencias/fase-08-integracion-http.md).
 
 ### Fase 09 — Streamlit como cliente HTTP
 

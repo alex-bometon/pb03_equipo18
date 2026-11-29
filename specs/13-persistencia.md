@@ -229,12 +229,17 @@ Los límites y permisos aplicables se establecen en [14-autenticacion-autorizaci
 
 Cuando una consulta sin thread_id vaya a iniciar LangGraph:
 
-1. Superar los controles de admisión y admisibilidad previa.
-2. Comprobar que el presupuesto temporal continúa vigente.
-3. Generar el identificador mediante nuevo_thread_id().
-4. Crear y confirmar la fila conversation.
-5. Comprobar nuevamente el presupuesto temporal.
-6. Inicializar y ejecutar LangGraph con el mismo identificador.
+1. Superar las comprobaciones de autorización, admisibilidad, filtrado previo y adaptación técnica de imágenes, cuando proceda.
+2. Generar el identificador mediante nuevo_thread_id() y reservar su bloqueo operativo.
+3. Superar los controles de capacidad y cuota comercial.
+4. Admitir la tarea en el executor.
+5. Completar la identificación semántica visual, cuando proceda.
+6. Comprobar que el presupuesto temporal continúa vigente.
+7. Crear y confirmar la fila conversation.
+8. Comprobar nuevamente el presupuesto temporal.
+9. Inicializar y ejecutar LangGraph con el mismo identificador.
+
+El identificador reservado será interno hasta confirmar la creación de la conversación. Si no procede iniciar LangGraph, no se creará ningún registro asociado a dicho identificador.
 
 La creación de la conversación constituye una transacción independiente del almacenamiento posterior de sus mensajes.
 
@@ -347,7 +352,9 @@ Los mensajes anteriormente confirmados permanecerán disponibles.
 
 El worker del asistente podrá crear la fila conversation antes de iniciar LangGraph, pero no realizará la escritura definitiva de sus mensajes.
 
-La persistencia de mensajes corresponderá al coordinador del servicio después de obtener un resultado válido y dentro del presupuesto de ejecución.
+La persistencia de mensajes corresponderá al coordinador del servicio después de aceptar un resultado válido cuya ejecución haya finalizado dentro del presupuesto temporal.
+
+La persistencia definitiva estará sometida a los controles SQL independientes establecidos en la especificación 15.
 
 Una vez comunicado el timeout, ningún resultado tardío podrá iniciar una nueva persistencia de mensajes.
 

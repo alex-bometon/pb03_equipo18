@@ -487,3 +487,50 @@ def test_integracion_filtra_punto_fijo_y_distrito(
         "punto_limpio_fijo"
     )
     assert resultados[0]["metadata"]["district"] == distrito
+
+
+# =========================================================
+# DISPONIBILIDAD DEL ÍNDICE VECTORIAL
+# =========================================================
+
+
+@pytest.mark.parametrize(
+    "campo",
+    [
+        None,
+        "embedding_model",
+        "embedding_dimensions",
+        "distance_metric",
+    ],
+)
+def test_comprobar_coleccion(
+    monkeypatch: pytest.MonkeyPatch,
+    campo: str | None,
+) -> None:
+    """Comprueba la compatibilidad de los metadatos del índice."""
+    coleccion = Mock()
+
+    coleccion.metadata = {
+        "embedding_model": retrieve.EMBEDDING_MODEL,
+        "embedding_dimensions": retrieve.EMBEDDING_DIMENSIONS,
+        "distance_metric": retrieve.CHROMA_DISTANCE,
+    }
+
+    abrir = Mock(return_value=(coleccion, 100))
+
+    monkeypatch.setattr(
+        retrieve,
+        "_abrir_coleccion",
+        abrir,
+    )
+
+    if campo is None:
+        assert retrieve.comprobar_coleccion() is None
+
+    else:
+        coleccion.metadata[campo] = "valor-incompatible"
+
+        with pytest.raises(RuntimeError):
+            retrieve.comprobar_coleccion()
+
+    abrir.assert_called_once_with()

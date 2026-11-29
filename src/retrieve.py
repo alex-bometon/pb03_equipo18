@@ -15,6 +15,7 @@ from google.genai import types
 from config import (
     CHROMA_COLLECTION_NAME,
     CHROMA_DIR,
+    CHROMA_DISTANCE,
     EMBEDDING_DIMENSIONS,
     EMBEDDING_MODEL,
     MAX_TOP_K_RETRIEVAL as MAX_TOP_K,
@@ -127,6 +128,24 @@ def _abrir_coleccion():
         raise ValueError("La colección de ChromaDB está vacía.")
 
     return coleccion, total
+
+def comprobar_coleccion() -> None:
+    """Comprueba la disponibilidad y compatibilidad del índice."""
+    coleccion, _ = _abrir_coleccion()
+
+    metadatos = coleccion.metadata or {}
+
+    esperados = {
+        "embedding_model": EMBEDDING_MODEL,
+        "embedding_dimensions": EMBEDDING_DIMENSIONS,
+        "distance_metric": CHROMA_DISTANCE,
+    }
+
+    if any(
+        metadatos.get(campo) != valor
+        for campo, valor in esperados.items()
+    ):
+        raise RuntimeError("La colección vectorial es incompatible.")
 
 
 # ---------------------------------------------------------

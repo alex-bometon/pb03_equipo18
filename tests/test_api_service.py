@@ -2,27 +2,51 @@
 
 import json
 import logging
-from uuid import uuid4
+from uuid import UUID, uuid4
 import pytest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, MagicMock
 from contextlib import ExitStack
+from copy import deepcopy
 
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import Session
+
+from api.security import generate_secret, hash_secret
+from src import db
+from src.models import ApiKey
+
+from config import MAX_TURNS_LIMIT
 from api.config import ApiSettings
 from api.schemas import AskOut, UbicacionIn
 from api.service import filtrar_entrada, identificar_entrada_visual
 from src.generation_validation import MENSAJE_ABSTENCION
 from api.error_catalog import ErrorCode
 from api.errors import ApiError
-from api.rate_limit import crear_limitador, reservar_cuota_comercial
+from api.rate_limit import (
+    SlidingWindowLog,
+    crear_limitador,
+    reservar_cuota_comercial,
+)
 from api.request_context import AuthContext
 import api.service as servicio
 from api.service import (
     ControlAdmision,
     EjecutorAsistente,
     PresupuestoEjecucion,
+    ejecutar_consulta_admitida,
+    ejecutar_turno_worker,
+    extraer_turno_resuelto,
     filtrar_entrada,
     identificar_entrada_visual,
+    identificar_imagen_admitida,
+    preparar_estado_ejecucion,
+    recuperar_estado_operativo,
+    resolver_hitl_worker,
+    validar_decision_hitl,
+    validar_nuevo_turno,
+    validar_resultado_agente,
 )
 from src.enums import ApiKeyRole
 from src.observability import (
@@ -35,7 +59,7 @@ from src.rag_intents import (
     MENSAJE_ACLARACION_HORARIO_MOVIL,
     MENSAJE_ACLARACION_PROXIMIDAD,
 )
-
+from src.state import EstadoProducto, crear_estado_producto, registrar_turno
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -746,6 +770,7 @@ def test_executor_sin_capacidad_no_consume_cuota(
     ejecutor, admision, limitador = recursos_ejecucion
     thread_id = uuid4()
     tarea = Mock()
+    registro = Mock()
 
     with admision.reservar_capacidad():
         with pytest.raises(ApiError) as error:
@@ -759,11 +784,13 @@ def test_executor_sin_capacidad_no_consume_cuota(
                     recursos,
                     thread_id=thread_id,
                     contexto_cuota=contexto_free,
+                    al_admitir=registro,
                 )
 
         assert error.value.code == ErrorCode.SERVER_BUSY
 
     tarea.assert_not_called()
+    registro.assert_not_called()
 
     reservar_cuota_comercial(limitador, contexto_free)
     reservar_cuota_comercial(limitador, contexto_free)
@@ -780,6 +807,7 @@ def test_executor_fallo_submit_revierte_cuota(
     """Revierte únicamente la cuota de una tarea no admitida."""
     ejecutor, admision, limitador = recursos_ejecucion
     thread_id = uuid4()
+    registro = Mock()
 
     reservar_cuota_comercial(limitador, contexto_free)
 
@@ -800,7 +828,10 @@ def test_executor_fallo_submit_revierte_cuota(
                 recursos,
                 thread_id=thread_id,
                 contexto_cuota=contexto_free,
+                al_admitir=registro,
             )
+
+    registro.assert_not_called()
 
     reservar_cuota_comercial(limitador, contexto_free)
 
@@ -914,6 +945,7 @@ def test_executor_timeout_retiene_recursos(contexto_free):
     thread_id = uuid4()
     iniciado = Event()
     liberar = Event()
+    registro = Mock()
 
     def tarea(presupuesto):
         iniciado.set()
@@ -935,10 +967,13 @@ def test_executor_timeout_retiene_recursos(contexto_free):
                     recursos,
                     thread_id=thread_id,
                     contexto_cuota=contexto_free,
+                    al_admitir=registro,
                 )
 
         assert error.value.code == ErrorCode.AGENT_TIMEOUT
         assert iniciado.is_set()
+
+        registro.assert_called_once_with()
 
         with pytest.raises(ApiError) as error:
             with admision.reservar_hilo(thread_id):
@@ -1407,3 +1442,1769 @@ def test_executor_no_registra_excepcion_completa(
     assert fallo["duration_ms"] >= 0
 
     assert secreto not in caplog.text
+
+
+# =========================================================
+# VALIDACIÓN DE RESULTADOS DEL AGENTE
+# =========================================================
+
+@pytest.fixture
+def resultado_agente() -> EstadoProducto:
+    """Proporciona un resultado válido pendiente de HITL."""
+    estado = crear_estado_producto(
+        thread_id=str(uuid4()),
+    )
+
+    estado.update({
+        "respuesta": "Consulta resuelta.",
+        "plan": [
+            "Identificar el residuo.",
+            "Comprobar su destino.",
+        ],
+        "pendiente_hitl": True,
+        "approval_id": str(uuid4()),
+        "turnos_consumidos": 1,
+        "abstencion": False,
+        "estado_evidencia": "suficiente",
+    })
+
+    return estado
+
+@pytest.mark.parametrize("aprobado", [None, True, False])
+def test_validar_resultado_agente_valido(
+    resultado_agente: EstadoProducto,
+    aprobado: bool | None,
+) -> None:
+    """Admite los tres resultados válidos de LangGraph."""
+    if aprobado is not None:
+        resultado_agente.update({
+            "pendiente_hitl": False,
+            "approval_id": None,
+            "plan_aprobado": aprobado,
+            "done": aprobado,
+        })
+
+    if aprobado is False:
+        resultado_agente.update({
+            "plan": [],
+            "respuesta": "Plan rechazado.",
+            "abstencion": True,
+            "estado_evidencia": "insuficiente",
+        })
+
+    resultado = validar_resultado_agente(
+        resultado_agente,
+        thread_id=UUID(resultado_agente["thread_id"]),
+        turnos_esperados=1,
+        aprobado_esperado=aprobado,
+    )
+
+    assert isinstance(resultado, AskOut)
+    assert resultado.plan_aprobado is aprobado
+    assert resultado.pendiente_hitl is (aprobado is None)
+    assert resultado.done is (aprobado is True)
+
+
+@pytest.mark.parametrize(
+    "campo, valor",
+    [
+        ("error", "Fallo técnico."),
+        ("respuesta", ""),
+        ("fuentes", None),
+        ("evidencias", None),
+        ("turnos_consumidos", 0),
+    ],
+)
+def test_validar_resultado_agente_invalido(
+    resultado_agente: EstadoProducto,
+    campo: str,
+    valor: object,
+) -> None:
+    """Traduce los fallos internos al catálogo de errores."""
+    resultado_agente[campo] = valor
+
+    with pytest.raises(ApiError) as error:
+        validar_resultado_agente(
+            resultado_agente,
+            thread_id=UUID(resultado_agente["thread_id"]),
+            turnos_esperados=1,
+            aprobado_esperado=None,
+        )
+
+    assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR
+
+
+def test_validar_resultado_agente_campo_ausente(
+    resultado_agente: EstadoProducto,
+) -> None:
+    """Rechaza un resultado cuyo contrato está incompleto."""
+    del resultado_agente["respuesta"]
+
+    with pytest.raises(ApiError) as error:
+        validar_resultado_agente(
+            resultado_agente,
+            thread_id=UUID(resultado_agente["thread_id"]),
+            turnos_esperados=1,
+            aprobado_esperado=None,
+        )
+
+    assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["thread_id", "turnos", "aprobacion"],
+)
+def test_validar_resultado_agente_inconsistente(
+    resultado_agente: EstadoProducto,
+    caso: str,
+) -> None:
+    """Rechaza resultados incompatibles con la operación solicitada."""
+    thread_id = UUID(resultado_agente["thread_id"])
+
+    with pytest.raises(ApiError) as error:
+        validar_resultado_agente(
+            resultado_agente,
+            thread_id=uuid4() if caso == "thread_id" else thread_id,
+            turnos_esperados=2 if caso == "turnos" else 1,
+            aprobado_esperado=True if caso == "aprobacion" else None,
+        )
+
+    assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR
+
+
+def test_resultado_invalido_invalida_checkpoint(
+    resultado_agente: EstadoProducto,
+    recursos_ejecucion,
+) -> None:
+    """Impide reutilizar un hilo tras una ejecución inválida."""
+    ejecutor, admision, _ = recursos_ejecucion
+    thread_id = UUID(resultado_agente["thread_id"])
+
+    resultado_agente["respuesta"] = ""
+
+    def tarea(presupuesto: PresupuestoEjecucion) -> AskOut:
+        """Simula un resultado inválido después de ejecutar el grafo."""
+        presupuesto.comprobar_vigencia(
+            modifica_checkpoint=True,
+        )
+
+        return validar_resultado_agente(
+            resultado_agente,
+            thread_id=thread_id,
+            turnos_esperados=1,
+            aprobado_esperado=None,
+        )
+
+    with pytest.raises(ApiError) as error:
+        with ExitStack() as recursos:
+            recursos.enter_context(
+                admision.reservar_hilo(thread_id),
+            )
+
+            ejecutor.ejecutar(
+                tarea,
+                recursos,
+                thread_id=thread_id,
+                contexto_cuota=None,
+            )
+
+    assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR
+
+    with pytest.raises(ApiError) as error:
+        with admision.reservar_hilo(thread_id):
+            pytest.fail("El hilo debe estar invalidado.")
+
+    assert error.value.code == ErrorCode.THREAD_STATE_LOST
+
+    with admision.reservar_capacidad():
+        pass
+
+
+def test_resultado_invalido_no_expone_datos(
+    resultado_agente: EstadoProducto,
+    eventos_tecnicos,
+) -> None:
+    """Registra el fallo sin revelar información interna."""
+    request_id, caplog = eventos_tecnicos
+    thread_id = UUID(resultado_agente["thread_id"])
+    secreto = "credencial-ficticia-no-registrable"
+
+    resultado_agente["error"] = secreto
+
+    with pytest.raises(ApiError) as error:
+        validar_resultado_agente(
+            resultado_agente,
+            thread_id=thread_id,
+            turnos_esperados=1,
+            aprobado_esperado=None,
+        )
+
+    eventos = obtener_eventos(caplog)
+
+    fallo = next(
+        evento for evento in eventos
+        if evento["event"] == "agent_result_invalid"
+    )
+
+    assert fallo["request_id"] == request_id
+    assert fallo["thread_id"] == str(thread_id)
+    assert fallo["error_code"] == "INTERNAL_SERVER_ERROR"
+    assert fallo["level"] == "ERROR"
+
+    assert secreto not in caplog.text
+    assert secreto not in str(error.value)
+
+# =========================================================
+# RECUPERACIÓN DEL ESTADO OPERATIVO
+# =========================================================
+
+@pytest.mark.parametrize("aprobado", [None, True, False])
+def test_recuperar_estado_operativo_valido(
+    resultado_agente: EstadoProducto,
+    monkeypatch: pytest.MonkeyPatch,
+    aprobado: bool | None,
+) -> None:
+    """Recupera checkpoints pendientes, aprobados y rechazados."""
+    if aprobado is not None:
+        resultado_agente.update({
+            "pendiente_hitl": False,
+            "approval_id": None,
+            "plan_aprobado": aprobado,
+            "done": aprobado,
+        })
+
+    if aprobado is False:
+        resultado_agente.update({
+            "plan": [],
+            "respuesta": "Plan rechazado.",
+            "abstencion": True,
+            "estado_evidencia": "insuficiente",
+        })
+
+    lectura = Mock(return_value=resultado_agente)
+
+    monkeypatch.setattr(
+        servicio,
+        "obtener_estado_hilo",
+        lectura,
+    )
+
+    admision = ControlAdmision(max_workers=1)
+    thread_id = UUID(resultado_agente["thread_id"])
+
+    with admision.reservar_hilo(thread_id):
+        estado = recuperar_estado_operativo(
+            thread_id,
+            admision,
+        )
+
+    assert estado == resultado_agente
+
+    lectura.assert_called_once_with(str(thread_id))
+
+    with admision.reservar_hilo(thread_id):
+        pass
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["inexistente", "inconsistente"],
+)
+def test_recuperar_estado_operativo_perdido(
+    monkeypatch: pytest.MonkeyPatch,
+    caso: str,
+) -> None:
+    """Invalida conversaciones cuyo checkpoint no es recuperable."""
+    lectura = Mock(return_value=None)
+
+    if caso == "inconsistente":
+        lectura.side_effect = RuntimeError(
+            "Checkpoint incompleto.",
+        )
+
+    monkeypatch.setattr(
+        servicio,
+        "obtener_estado_hilo",
+        lectura,
+    )
+
+    admision = ControlAdmision(max_workers=1)
+    thread_id = uuid4()
+
+    with pytest.raises(ApiError) as error:
+        with admision.reservar_hilo(thread_id):
+            recuperar_estado_operativo(
+                thread_id,
+                admision,
+            )
+
+    assert error.value.code == ErrorCode.THREAD_STATE_LOST
+
+    with pytest.raises(ApiError) as error:
+        with admision.reservar_hilo(thread_id):
+            pytest.fail("El hilo debe estar invalidado.")
+
+    assert error.value.code == ErrorCode.THREAD_STATE_LOST
+
+    lectura.assert_called_once_with(str(thread_id))
+
+
+@pytest.mark.parametrize(
+    "campo, valor",
+    [
+        ("error", "Fallo técnico."),
+        ("max_turns", True),
+        ("max_turns", 0),
+        ("max_turns", MAX_TURNS_LIMIT + 1),
+        ("turnos_consumidos", MAX_TURNS_LIMIT + 1),
+        ("turnos_consumidos", 0),
+        ("contexto_revision", None),
+    ],
+)
+def test_recuperar_estado_operativo_invalido(
+    resultado_agente: EstadoProducto,
+    monkeypatch: pytest.MonkeyPatch,
+    campo: str,
+    valor: object,
+) -> None:
+    """Rechaza valores inconsistentes del checkpoint recuperado."""
+    resultado_agente[campo] = valor
+
+    monkeypatch.setattr(
+        servicio,
+        "obtener_estado_hilo",
+        Mock(return_value=resultado_agente),
+    )
+
+    admision = ControlAdmision(max_workers=1)
+    thread_id = UUID(resultado_agente["thread_id"])
+
+    with pytest.raises(ApiError) as error:
+        with admision.reservar_hilo(thread_id):
+            recuperar_estado_operativo(
+                thread_id,
+                admision,
+            )
+
+    assert error.value.code == ErrorCode.THREAD_STATE_LOST
+
+
+def test_recuperar_estado_operativo_turnos_agotados(
+    resultado_agente: EstadoProducto,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Permite recuperar un estado válido con turnos agotados."""
+    resultado_agente["turnos_consumidos"] = (
+        resultado_agente["max_turns"]
+    )
+
+    monkeypatch.setattr(
+        servicio,
+        "obtener_estado_hilo",
+        Mock(return_value=resultado_agente),
+    )
+
+    admision = ControlAdmision(max_workers=1)
+    thread_id = UUID(resultado_agente["thread_id"])
+
+    with admision.reservar_hilo(thread_id):
+        estado = recuperar_estado_operativo(
+            thread_id,
+            admision,
+        )
+
+    assert estado["turnos_consumidos"] == estado["max_turns"]
+
+
+# =========================================================
+# ADMISIBILIDAD DE NUEVOS TURNOS
+# =========================================================
+
+@pytest.mark.parametrize(
+    "aprobado, agotado, codigo",
+    [
+        (True, False, ErrorCode.THREAD_CLOSED),
+        (True, True, ErrorCode.THREAD_CLOSED),
+        (None, False, ErrorCode.PENDING_APPROVAL),
+        (None, True, ErrorCode.PENDING_APPROVAL),
+        (False, True, ErrorCode.TURN_LIMIT_REACHED),
+    ],
+)
+def test_validar_nuevo_turno_rechazado(
+    resultado_agente: EstadoProducto,
+    aprobado: bool | None,
+    agotado: bool,
+    codigo: ErrorCode,
+) -> None:
+    """Rechaza consultas incompatibles con el estado operativo."""
+    if aprobado is not None:
+        resultado_agente.update({
+            "pendiente_hitl": False,
+            "approval_id": None,
+            "plan_aprobado": aprobado,
+            "done": aprobado,
+        })
+
+    if aprobado is False:
+        resultado_agente.update({
+            "plan": [],
+            "respuesta": "Plan rechazado.",
+            "abstencion": True,
+            "estado_evidencia": "insuficiente",
+        })
+
+    if agotado:
+        resultado_agente["turnos_consumidos"] = (
+            resultado_agente["max_turns"]
+        )
+
+    original = deepcopy(resultado_agente)
+
+    with pytest.raises(ApiError) as error:
+        validar_nuevo_turno(resultado_agente)
+
+    assert error.value.code == codigo
+    assert resultado_agente == original
+
+
+def test_validar_nuevo_turno_disponible(
+    resultado_agente: EstadoProducto,
+) -> None:
+    """Admite una reformulación sin modificar el estado."""
+    resultado_agente.update({
+        "pendiente_hitl": False,
+        "approval_id": None,
+        "plan_aprobado": False,
+        "done": False,
+        "plan": [],
+        "respuesta": "Plan rechazado.",
+        "abstencion": True,
+        "estado_evidencia": "insuficiente",
+    })
+
+    original = deepcopy(resultado_agente)
+
+    assert validar_nuevo_turno(resultado_agente) is None
+    assert resultado_agente == original
+
+
+# =========================================================
+# ADMISIBILIDAD DE DECISIONES HITL
+# =========================================================
+
+@pytest.mark.parametrize("agotado", [False, True])
+def test_validar_decision_hitl_valida(
+    resultado_agente: EstadoProducto,
+    agotado: bool,
+) -> None:
+    """Admite decisiones incluso cuando no quedan nuevos turnos."""
+    if agotado:
+        resultado_agente["turnos_consumidos"] = (
+            resultado_agente["max_turns"]
+        )
+
+    approval_id = resultado_agente["approval_id"]
+    assert approval_id is not None
+
+    original = deepcopy(resultado_agente)
+
+    assert validar_decision_hitl(
+        resultado_agente,
+        approval_id,
+    ) is None
+
+    assert resultado_agente == original
+
+
+@pytest.mark.parametrize("aprobado", [True, False])
+def test_validar_decision_hitl_sin_pendiente(
+    resultado_agente: EstadoProducto,
+    aprobado: bool,
+) -> None:
+    """Impide resolver una propuesta previamente resuelta."""
+    approval_id = resultado_agente["approval_id"]
+    assert approval_id is not None
+
+    resultado_agente.update({
+        "pendiente_hitl": False,
+        "approval_id": None,
+        "plan_aprobado": aprobado,
+        "done": aprobado,
+    })
+
+    original = deepcopy(resultado_agente)
+
+    with pytest.raises(ApiError) as error:
+        validar_decision_hitl(
+            resultado_agente,
+            approval_id,
+        )
+
+    assert error.value.code == ErrorCode.NO_PENDING_APPROVAL
+    assert resultado_agente == original
+
+
+def test_validar_decision_hitl_obsoleta(
+    resultado_agente: EstadoProducto,
+) -> None:
+    """Rechaza identificadores ajenos a la propuesta pendiente."""
+    approval_id = str(uuid4())
+
+    assert approval_id != resultado_agente["approval_id"]
+
+    original = deepcopy(resultado_agente)
+
+    with pytest.raises(ApiError) as error:
+        validar_decision_hitl(
+            resultado_agente,
+            approval_id,
+        )
+
+    assert error.value.code == ErrorCode.STALE_APPROVAL
+    assert resultado_agente == original
+
+
+# =========================================================
+# ADMISIÓN DE CONSULTAS COSTOSAS
+# =========================================================
+
+
+@pytest.mark.parametrize("nueva", [True, False])
+def test_ejecutar_consulta_admitida(
+    recursos_ejecucion: tuple[
+        EjecutorAsistente,
+        ControlAdmision,
+        SlidingWindowLog,
+    ],
+    contexto_free: AuthContext,
+    monkeypatch: pytest.MonkeyPatch,
+    nueva: bool,
+) -> None:
+    """Admite consultas conservando su identidad y bloqueo."""
+    ejecutor, admision, limitador = recursos_ejecucion
+
+    thread_id = uuid4()
+
+    generador = Mock(return_value=str(thread_id))
+
+    monkeypatch.setattr(
+        servicio,
+        "nuevo_thread_id",
+        generador,
+    )
+
+    estado = None
+
+    def tarea(
+        identificador: UUID,
+        presupuesto: PresupuestoEjecucion,
+    ) -> str:
+        """Comprueba los recursos disponibles dentro del worker."""
+        assert identificador == thread_id
+
+        presupuesto.comprobar_vigencia()
+
+        with pytest.raises(ApiError) as error:
+            with admision.reservar_hilo(identificador):
+                pytest.fail("El hilo debe permanecer reservado.")
+
+        assert error.value.code == ErrorCode.THREAD_BUSY
+
+        return "resultado válido"
+
+    with ExitStack() as recursos:
+        if not nueva:
+            estado = crear_estado_producto(
+                thread_id=str(thread_id),
+            )
+
+            recursos.enter_context(
+                admision.reservar_hilo(thread_id),
+            )
+
+        identificador, resultado = ejecutar_consulta_admitida(
+            tarea,
+            recursos,
+            estado=estado,
+            contexto=contexto_free,
+            admision=admision,
+            ejecutor=ejecutor,
+        )
+
+        assert identificador == thread_id
+        assert resultado == "resultado válido"
+
+        with pytest.raises(ApiError) as error:
+            with admision.reservar_hilo(thread_id):
+                pytest.fail("El hilo debe seguir reservado.")
+
+        assert error.value.code == ErrorCode.THREAD_BUSY
+
+    if nueva:
+        generador.assert_called_once()
+    else:
+        generador.assert_not_called()
+
+    with admision.reservar_hilo(thread_id):
+        with admision.reservar_capacidad():
+            pass
+
+    reservar_cuota_comercial(limitador, contexto_free)
+
+    with pytest.raises(ApiError) as error:
+        reservar_cuota_comercial(limitador, contexto_free)
+
+    assert error.value.code == ErrorCode.RATE_LIMIT_EXCEEDED
+
+
+@pytest.mark.parametrize(
+    "caso, codigo",
+    [
+        ("capacidad", ErrorCode.SERVER_BUSY),
+        ("cuota", ErrorCode.RATE_LIMIT_EXCEEDED),
+    ],
+)
+def test_ejecutar_consulta_admitida_rechazada(
+    recursos_ejecucion: tuple[
+        EjecutorAsistente,
+        ControlAdmision,
+        SlidingWindowLog,
+    ],
+    contexto_free: AuthContext,
+    monkeypatch: pytest.MonkeyPatch,
+    caso: str,
+    codigo: ErrorCode,
+) -> None:
+    """Libera el identificador de una consulta no admitida."""
+    ejecutor, admision, limitador = recursos_ejecucion
+
+    thread_id = uuid4()
+
+    generador = Mock(return_value=str(thread_id))
+
+    monkeypatch.setattr(
+        servicio,
+        "nuevo_thread_id",
+        generador,
+    )
+
+    tarea = Mock()
+
+    with ExitStack() as ocupacion:
+        if caso == "capacidad":
+            ocupacion.enter_context(
+                admision.reservar_capacidad(),
+            )
+
+        else:
+            reservar_cuota_comercial(
+                limitador,
+                contexto_free,
+            )
+
+            reservar_cuota_comercial(
+                limitador,
+                contexto_free,
+            )
+
+        with pytest.raises(ApiError) as error:
+            with ExitStack() as recursos:
+                ejecutar_consulta_admitida(
+                    tarea,
+                    recursos,
+                    estado=None,
+                    contexto=contexto_free,
+                    admision=admision,
+                    ejecutor=ejecutor,
+                )
+
+        assert error.value.code == codigo
+
+    tarea.assert_not_called()
+    generador.assert_called_once()
+
+    with admision.reservar_hilo(thread_id):
+        with admision.reservar_capacidad():
+            pass
+
+    if caso == "capacidad":
+        reservar_cuota_comercial(
+            limitador,
+            contexto_free,
+        )
+
+        reservar_cuota_comercial(
+            limitador,
+            contexto_free,
+        )
+
+        with pytest.raises(ApiError) as error:
+            reservar_cuota_comercial(
+                limitador,
+                contexto_free,
+            )
+
+        assert error.value.code == ErrorCode.RATE_LIMIT_EXCEEDED
+
+
+# =========================================================
+# IDENTIFICACIÓN VISUAL DENTRO DEL WORKER
+# =========================================================
+
+
+def test_identificar_imagen_admitida_sin_imagen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No ejecuta identificación en una consulta textual."""
+    identificar = Mock()
+
+    monkeypatch.setattr(
+        servicio,
+        "identificar_entrada_visual",
+        identificar,
+    )
+
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    resultado = identificar_imagen_admitida(
+        None,
+        estado=None,
+        presupuesto=presupuesto,
+    )
+
+    assert resultado is None
+
+    identificar.assert_not_called()
+
+
+def test_identificar_imagen_admitida_valida(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Conserva la identificación admitida dentro del presupuesto."""
+    identificacion = {
+        "estado": "allowed",
+        "descripcion": "Una botella de plástico.",
+    }
+
+    identificar = Mock(return_value=identificacion)
+
+    monkeypatch.setattr(
+        servicio,
+        "identificar_entrada_visual",
+        identificar,
+    )
+
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    resultado = identificar_imagen_admitida(
+        (b"imagen adaptada", "PNG"),
+        estado=None,
+        presupuesto=presupuesto,
+    )
+
+    assert resultado == identificacion
+
+    identificar.assert_called_once_with(
+        b"imagen adaptada",
+        "PNG",
+        thread_id=None,
+        turnos_consumidos=0,
+    )
+
+    assert presupuesto.invalidar() is False
+
+
+@pytest.mark.parametrize(
+    "con_hilo, clasificacion, motivo",
+    [
+        (False, "out_of_domain", "fuera_de_dominio"),
+        (True, "uncertain", "ambiguedad"),
+    ],
+)
+def test_identificar_imagen_admitida_rechazo_semantico(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    con_hilo: bool,
+    clasificacion: str,
+    motivo: str,
+) -> None:
+    """Conserva únicamente la identidad previamente autorizada."""
+    assets = tmp_path / "assets"
+    assets.mkdir()
+
+    monkeypatch.setattr("api.images.ASSETS_DIR", assets)
+
+    modelo = Mock(return_value={
+        "estado": clasificacion,
+        "descripcion": "Descripción interna de prueba.",
+    })
+
+    monkeypatch.setattr(
+        servicio,
+        "identificar_imagen",
+        modelo,
+    )
+
+    estado = None
+    thread_id = None
+    turnos = 0
+
+    if con_hilo:
+        thread_id = str(uuid4())
+        turnos = 1
+
+        estado = crear_estado_producto(
+            thread_id=thread_id,
+        )
+
+        estado["turnos_consumidos"] = turnos
+
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    resultado = identificar_imagen_admitida(
+        (b"imagen adaptada", "PNG"),
+        estado=estado,
+        presupuesto=presupuesto,
+    )
+
+    assert isinstance(resultado, AskOut)
+    assert resultado.thread_id == thread_id
+    assert resultado.turnos_consumidos == turnos
+    assert resultado.motivo == motivo
+    assert resultado.pendiente_hitl is False
+    assert resultado.approval_id is None
+
+    modelo.assert_called_once()
+
+    assert presupuesto.invalidar() is False
+    assert not Path(modelo.call_args.args[0]).exists()
+
+    if estado is not None:
+        assert estado["turnos_consumidos"] == turnos
+
+
+@pytest.mark.parametrize("antes", [True, False])
+def test_identificar_imagen_admitida_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    antes: bool,
+) -> None:
+    """Impide iniciar o aceptar identificaciones fuera de plazo."""
+    ahora = 0.0
+
+    presupuesto = PresupuestoEjecucion(
+        60.0,
+        reloj=lambda: ahora,
+    )
+
+    def identificar(*args: object, **kwargs: object) -> dict:
+        """Simula una identificación que agota el presupuesto."""
+        nonlocal ahora
+
+        ahora = 61.0
+
+        return {
+            "estado": "allowed",
+            "descripcion": "Una botella de plástico.",
+        }
+
+    modelo = Mock(side_effect=identificar)
+
+    monkeypatch.setattr(
+        servicio,
+        "identificar_entrada_visual",
+        modelo,
+    )
+
+    if antes:
+        ahora = 61.0
+
+    with pytest.raises(ApiError) as error:
+        identificar_imagen_admitida(
+            (b"imagen adaptada", "PNG"),
+            estado=None,
+            presupuesto=presupuesto,
+        )
+
+    assert error.value.code == ErrorCode.AGENT_TIMEOUT
+
+    if antes:
+        modelo.assert_not_called()
+    else:
+        modelo.assert_called_once()
+
+    assert presupuesto.invalidar() is False
+
+
+# =========================================================
+# CREACIÓN PERSISTENTE DE CONVERSACIONES
+# =========================================================
+
+
+@pytest.fixture
+def contexto_persistente(clean_db: Engine) -> AuthContext:
+    """Crea una credencial Free en PostgreSQL de pruebas."""
+    with Session(clean_db) as session:
+        api_key = ApiKey(
+            key_hash=hash_secret(generate_secret()),
+            role=ApiKeyRole.FREE,
+        )
+
+        db.create_api_key(session, api_key)
+        session.flush()
+
+        contexto = AuthContext(
+            user_id=None,
+            api_key_id=api_key.id,
+            role=ApiKeyRole.FREE,
+        )
+
+        session.commit()
+
+    return contexto
+
+
+@pytest.mark.integration
+def test_preparar_estado_ejecucion_nuevo(
+    clean_db: Engine,
+    contexto_persistente: AuthContext,
+) -> None:
+    """Persiste una conversación e inicializa su estado operativo."""
+    thread_id = uuid4()
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    estado = preparar_estado_ejecucion(
+        clean_db,
+        contexto_persistente,
+        thread_id,
+        estado=None,
+        presupuesto=presupuesto,
+    )
+
+    assert estado["thread_id"] == str(thread_id)
+    assert estado["turnos_consumidos"] == 0
+    assert estado["done"] is False
+    assert estado["pendiente_hitl"] is False
+    assert estado["approval_id"] is None
+
+    with Session(clean_db) as session:
+        conversacion = db.get_conversation_by_id(
+            session,
+            thread_id,
+        )
+
+        assert conversacion is not None
+        assert conversacion.id == thread_id
+        assert conversacion.api_key_id == contexto_persistente.api_key_id
+
+        assert db.list_messages(session, thread_id) == []
+
+    assert presupuesto.invalidar() is False
+
+
+def test_preparar_estado_ejecucion_existente(
+    monkeypatch: pytest.MonkeyPatch,
+    contexto_free: AuthContext,
+) -> None:
+    """Reutiliza el estado autorizado sin iniciar otra sesión SQL."""
+    thread_id = uuid4()
+
+    estado = crear_estado_producto(
+        thread_id=str(thread_id),
+    )
+
+    estado["turnos_consumidos"] = 1
+
+    sesion = Mock()
+
+    monkeypatch.setattr(
+        servicio,
+        "Session",
+        sesion,
+    )
+
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    resultado = preparar_estado_ejecucion(
+        Mock(spec=Engine),
+        contexto_free,
+        thread_id,
+        estado=estado,
+        presupuesto=presupuesto,
+    )
+
+    assert resultado is estado
+    assert resultado["turnos_consumidos"] == 1
+
+    sesion.assert_not_called()
+
+
+def test_preparar_estado_ejecucion_timeout_previo(
+    monkeypatch: pytest.MonkeyPatch,
+    contexto_free: AuthContext,
+) -> None:
+    """Impide iniciar una transacción con el presupuesto agotado."""
+    ahora = 0.0
+
+    presupuesto = PresupuestoEjecucion(
+        60.0,
+        reloj=lambda: ahora,
+    )
+
+    ahora = 61.0
+
+    sesion = Mock()
+
+    monkeypatch.setattr(
+        servicio,
+        "Session",
+        sesion,
+    )
+
+    with pytest.raises(ApiError) as error:
+        preparar_estado_ejecucion(
+            Mock(spec=Engine),
+            contexto_free,
+            uuid4(),
+            estado=None,
+            presupuesto=presupuesto,
+        )
+
+    assert error.value.code == ErrorCode.AGENT_TIMEOUT
+
+    sesion.assert_not_called()
+
+    assert presupuesto.invalidar() is False
+
+
+@pytest.mark.integration
+def test_preparar_estado_ejecucion_timeout_posterior(
+    clean_db: Engine,
+    contexto_persistente: AuthContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Conserva la fila confirmada sin iniciar un estado tardío."""
+    ahora = 0.0
+
+    presupuesto = PresupuestoEjecucion(
+        60.0,
+        reloj=lambda: ahora,
+    )
+
+    thread_id = uuid4()
+
+    crear_original = db.create_conversation
+
+    def crear_con_timeout(*args, **kwargs):
+        """Agota el presupuesto durante la transacción."""
+        nonlocal ahora
+
+        conversacion = crear_original(*args, **kwargs)
+
+        ahora = 61.0
+
+        return conversacion
+
+    monkeypatch.setattr(
+        db,
+        "create_conversation",
+        crear_con_timeout,
+    )
+
+    inicializar = Mock()
+
+    monkeypatch.setattr(
+        servicio,
+        "crear_estado_producto",
+        inicializar,
+    )
+
+    with pytest.raises(ApiError) as error:
+        preparar_estado_ejecucion(
+            clean_db,
+            contexto_persistente,
+            thread_id,
+            estado=None,
+            presupuesto=presupuesto,
+        )
+
+    assert error.value.code == ErrorCode.AGENT_TIMEOUT
+
+    inicializar.assert_not_called()
+
+    with Session(clean_db) as session:
+        conversacion = db.get_conversation_by_id(
+            session,
+            thread_id,
+        )
+
+        assert conversacion is not None
+        assert db.list_messages(session, thread_id) == []
+
+    assert presupuesto.invalidar() is False
+
+
+def test_preparar_estado_ejecucion_fallo_commit(
+    monkeypatch: pytest.MonkeyPatch,
+    contexto_free: AuthContext,
+) -> None:
+    """Impide inicializar el estado si falla la confirmación SQL."""
+    thread_id = uuid4()
+
+    session = MagicMock(spec=Session)
+    session.__enter__.return_value = session
+
+    session.commit.side_effect = SQLAlchemyError(
+        "Fallo de confirmación simulado.",
+    )
+
+    monkeypatch.setattr(
+        servicio,
+        "Session",
+        Mock(return_value=session),
+    )
+
+    crear = Mock()
+    inicializar = Mock()
+
+    monkeypatch.setattr(
+        db,
+        "create_conversation",
+        crear,
+    )
+
+    monkeypatch.setattr(
+        servicio,
+        "crear_estado_producto",
+        inicializar,
+    )
+
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    with pytest.raises(ApiError) as error:
+        preparar_estado_ejecucion(
+            Mock(spec=Engine),
+            contexto_free,
+            thread_id,
+            estado=None,
+            presupuesto=presupuesto,
+        )
+
+    assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR
+
+    crear.assert_called_once_with(
+        session,
+        thread_id,
+        contexto_free.api_key_id,
+    )
+
+    session.commit.assert_called_once()
+    session.__exit__.assert_called_once()
+    inicializar.assert_not_called()
+
+    assert presupuesto.invalidar() is False
+
+
+def test_preparar_estado_ejecucion_sin_clave(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Impide crear conversaciones sin una clave asociada."""
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=None,
+        role=None,
+    )
+
+    sesion = Mock()
+
+    monkeypatch.setattr(
+        servicio,
+        "Session",
+        sesion,
+    )
+
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    with pytest.raises(ApiError) as error:
+        preparar_estado_ejecucion(
+            Mock(spec=Engine),
+            contexto,
+            uuid4(),
+            estado=None,
+            presupuesto=presupuesto,
+        )
+
+    assert error.value.code == ErrorCode.API_KEY_REQUIRED
+
+    sesion.assert_not_called()
+
+
+# =========================================================
+# EJECUCIÓN CONTROLADA DEL TURNO
+# =========================================================
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_ejecutar_turno_worker_valido(
+    monkeypatch: pytest.MonkeyPatch,
+    contexto_free: AuthContext,
+    resultado_agente: EstadoProducto,
+    multimodal: bool,
+) -> None:
+    """Integra las fases previas y valida el resultado del agente."""
+    thread_id = UUID(resultado_agente["thread_id"])
+
+    estado_base = crear_estado_producto(thread_id=str(thread_id))
+
+    identificacion = (
+        {
+            "estado": "allowed",
+            "descripcion": "Una botella de plástico.",
+        }
+        if multimodal
+        else None
+    )
+
+    imagen = (
+        (b"imagen adaptada", "PNG")
+        if multimodal
+        else None
+    )
+
+    identificar = Mock(return_value=identificacion)
+    preparar = Mock(return_value=estado_base)
+    procesar = Mock(return_value=resultado_agente)
+
+    monkeypatch.setattr(servicio, "identificar_imagen_admitida", identificar)
+
+    monkeypatch.setattr(servicio, "preparar_estado_ejecucion", preparar)
+
+    monkeypatch.setattr(servicio, "procesar_turno", procesar)
+
+    engine = Mock(spec=Engine)
+    presupuesto = PresupuestoEjecucion(60.0)
+    ubicacion = UbicacionIn(latitud=40.4168, longitud=-3.7038)
+
+    pregunta = "¿Dónde tiro una botella de plástico?"
+
+    resultado, estado = ejecutar_turno_worker(
+        engine,
+        contexto_free,
+        thread_id,
+        pregunta,
+        estado=None,
+        presupuesto=presupuesto,
+        ubicacion=ubicacion,
+        max_steps=2,
+        imagen_adaptada=imagen,
+    )
+
+    identificar.assert_called_once_with(
+        imagen,
+        estado=None,
+        presupuesto=presupuesto,
+    )
+
+    preparar.assert_called_once_with(
+        engine,
+        contexto_free,
+        thread_id,
+        estado=None,
+        presupuesto=presupuesto,
+    )
+
+    procesar.assert_called_once_with(
+        estado_base,
+        pregunta,
+        str(thread_id),
+        max_steps=2,
+        ubicacion={"latitud": 40.4168, "longitud": -3.7038},
+        identificacion_imagen=identificacion,
+    )
+
+    assert isinstance(resultado, AskOut)
+    assert resultado.thread_id == str(thread_id)
+    assert resultado.turnos_consumidos == 1
+    assert resultado.pendiente_hitl is True
+    assert resultado.plan_aprobado is None
+    assert resultado.done is False
+
+    assert estado is resultado_agente
+    assert presupuesto.invalidar() is True
+
+
+def test_ejecutar_turno_worker_respuesta_previa(
+    monkeypatch: pytest.MonkeyPatch,
+    contexto_free: AuthContext,
+) -> None:
+    """Impide crear conversaciones tras un rechazo semántico."""
+    respuesta = filtrar_entrada("¿Cómo programo una API?")
+
+    assert isinstance(respuesta, AskOut)
+
+    identificar = Mock(return_value=respuesta)
+    preparar = Mock()
+    procesar = Mock()
+
+    monkeypatch.setattr(servicio, "identificar_imagen_admitida", identificar)
+
+    monkeypatch.setattr(servicio, "preparar_estado_ejecucion", preparar)
+
+    monkeypatch.setattr(servicio, "procesar_turno", procesar)
+
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    resultado, estado = ejecutar_turno_worker(
+        Mock(spec=Engine),
+        contexto_free,
+        uuid4(),
+        "¿Dónde reciclo este residuo?",
+        auto_aprobar=True,
+        estado=None,
+        presupuesto=presupuesto,
+        imagen_adaptada=(b"imagen adaptada", "PNG"),
+    )
+
+    assert resultado is respuesta
+    assert resultado.thread_id is None
+    assert resultado.turnos_consumidos == 0
+    assert estado is None
+
+    identificar.assert_called_once()
+    preparar.assert_not_called()
+    procesar.assert_not_called()
+
+    assert presupuesto.invalidar() is False
+
+
+@pytest.mark.parametrize(
+    "caso, codigo, expuesto",
+    [
+        ("previo", ErrorCode.AGENT_TIMEOUT, False),
+        ("posterior", ErrorCode.AGENT_TIMEOUT, True),
+        ("invalido", ErrorCode.INTERNAL_SERVER_ERROR, True),
+    ],
+)
+def test_ejecutar_turno_worker_fallo(
+    monkeypatch: pytest.MonkeyPatch,
+    contexto_free: AuthContext,
+    resultado_agente: EstadoProducto,
+    caso: str,
+    codigo: ErrorCode,
+    expuesto: bool,
+) -> None:
+    """Controla fallos antes y después de exponer el checkpoint."""
+    thread_id = UUID(resultado_agente["thread_id"])
+
+    estado_base = crear_estado_producto(
+        thread_id=str(thread_id),
+    )
+
+    ahora = 0.0
+
+    presupuesto = PresupuestoEjecucion(
+        60.0,
+        reloj=lambda: ahora,
+    )
+
+    def preparar(*args, **kwargs) -> EstadoProducto:
+        """Simula la preparación del estado operativo."""
+        nonlocal ahora
+
+        if caso == "previo":
+            ahora = 61.0
+
+        return estado_base
+
+    def procesar(*args, **kwargs) -> EstadoProducto:
+        """Simula el resultado producido por LangGraph."""
+        nonlocal ahora
+
+        if caso == "posterior":
+            ahora = 61.0
+
+        elif caso == "invalido":
+            resultado_agente["turnos_consumidos"] = 2
+
+        return resultado_agente
+
+    agente = Mock(side_effect=procesar)
+
+    monkeypatch.setattr(
+        servicio,
+        "preparar_estado_ejecucion",
+        preparar,
+    )
+
+    monkeypatch.setattr(
+        servicio,
+        "procesar_turno",
+        agente,
+    )
+
+    with pytest.raises(ApiError) as error:
+        ejecutar_turno_worker(
+            Mock(spec=Engine),
+            contexto_free,
+            thread_id,
+            "¿Dónde tiro una botella de plástico?",
+            estado=None,
+            presupuesto=presupuesto,
+        )
+
+    assert error.value.code == codigo
+
+    if caso == "previo":
+        agente.assert_not_called()
+    else:
+        agente.assert_called_once()
+
+    assert presupuesto.invalidar() is expuesto
+
+
+# =========================================================
+# RESOLUCIÓN HITL DENTRO DEL WORKER
+# =========================================================
+
+
+@pytest.mark.parametrize("aprobado", [True, False])
+def test_resolver_hitl_worker_valido(
+    monkeypatch: pytest.MonkeyPatch,
+    resultado_agente: EstadoProducto,
+    aprobado: bool,
+) -> None:
+    """Resuelve HITL sin incrementar el contador de turnos."""
+    thread_id = UUID(resultado_agente["thread_id"])
+    approval_id = resultado_agente["approval_id"]
+
+    estado_final = deepcopy(resultado_agente)
+
+    estado_final.update({
+        "pendiente_hitl": False,
+        "approval_id": None,
+        "plan_aprobado": aprobado,
+        "done": aprobado,
+    })
+
+    if not aprobado:
+        estado_final.update({
+            "plan": [],
+            "respuesta": "Plan rechazado.",
+            "abstencion": True,
+            "estado_evidencia": "insuficiente",
+        })
+
+    resolver = Mock(return_value=estado_final)
+
+    monkeypatch.setattr(servicio, "aprobar_plan", resolver)
+
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    resultado, estado = resolver_hitl_worker(
+        resultado_agente,
+        thread_id,
+        aprobado=aprobado,
+        approval_id=approval_id,
+        presupuesto=presupuesto,
+    )
+
+    resolver.assert_called_once_with(
+        str(thread_id),
+        aprobado,
+        approval_id=approval_id,
+    )
+
+    assert isinstance(resultado, AskOut)
+    assert resultado.thread_id == str(thread_id)
+    assert resultado.plan_aprobado is aprobado
+    assert resultado.done is aprobado
+    assert resultado.pendiente_hitl is False
+    assert resultado.approval_id is None
+    assert resultado.turnos_consumidos == 1
+
+    assert estado is estado_final
+    assert presupuesto.invalidar() is True
+
+
+@pytest.mark.parametrize("antes", [True, False])
+def test_resolver_hitl_worker_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    resultado_agente: EstadoProducto,
+    antes: bool,
+) -> None:
+    """Impide iniciar o aceptar una resolución HITL fuera de plazo."""
+    ahora = 0.0
+
+    presupuesto = PresupuestoEjecucion(
+        60.0,
+        reloj=lambda: ahora,
+    )
+
+    def resolver(*args, **kwargs) -> EstadoProducto:
+        """Simula el agotamiento del presupuesto durante HITL."""
+        nonlocal ahora
+
+        ahora = 61.0
+
+        return resultado_agente
+
+    decision = Mock(side_effect=resolver)
+
+    monkeypatch.setattr(servicio, "aprobar_plan", decision)
+
+    if antes:
+        ahora = 61.0
+
+    with pytest.raises(ApiError) as error:
+        resolver_hitl_worker(
+            resultado_agente,
+            UUID(resultado_agente["thread_id"]),
+            aprobado=True,
+            approval_id=resultado_agente["approval_id"],
+            presupuesto=presupuesto,
+        )
+
+    assert error.value.code == ErrorCode.AGENT_TIMEOUT
+
+    if antes:
+        decision.assert_not_called()
+    else:
+        decision.assert_called_once()
+
+    assert presupuesto.invalidar() is (not antes)
+
+
+# =========================================================
+# EXTRACCIÓN DE TURNOS RESUELTOS
+# =========================================================
+
+
+@pytest.mark.parametrize("aprobado", [True, False])
+def test_extraer_turno_resuelto(
+    resultado_agente: EstadoProducto,
+    aprobado: bool,
+) -> None:
+    """Extrae la pregunta original y la respuesta definitiva."""
+    estado = resultado_agente
+
+    pregunta = "¿Dónde tiro una botella de plástico?"
+    propuesta = estado["respuesta"]
+
+    estado["pedido_original"] = pregunta
+    estado["pedido"] = "Clasificar botella de plástico."
+
+    estado["historial_turnos"] = registrar_turno(
+        estado,
+        aprobado=aprobado,
+    )
+
+    estado.update({
+        "pendiente_hitl": False,
+        "approval_id": None,
+        "plan_aprobado": aprobado,
+        "done": aprobado,
+    })
+
+    respuesta = propuesta
+
+    if not aprobado:
+        respuesta = "Plan rechazado. Puedes reformular tu consulta."
+
+        estado.update({
+            "plan": [],
+            "respuesta": respuesta,
+            "abstencion": True,
+            "estado_evidencia": "insuficiente",
+        })
+
+    resultado = validar_resultado_agente(
+        estado,
+        thread_id=UUID(estado["thread_id"]),
+        turnos_esperados=1,
+        aprobado_esperado=aprobado,
+    )
+
+    turno = extraer_turno_resuelto(resultado, estado)
+
+    assert turno == (1, pregunta, respuesta)
+
+    if not aprobado:
+        assert estado["historial_turnos"][-1]["respuesta"] == propuesta
+        assert turno[2] != propuesta
+
+
+def test_extraer_turno_resuelto_respuesta_previa() -> None:
+    """No genera mensajes para respuestas anteriores al agente."""
+    resultado = filtrar_entrada("¿Cómo programo una API?")
+
+    assert isinstance(resultado, AskOut)
+
+    assert extraer_turno_resuelto(resultado, None) is None
+
+
+def test_extraer_turno_resuelto_pendiente(
+    resultado_agente: EstadoProducto,
+) -> None:
+    """No genera mensajes mientras HITL permanece pendiente."""
+    estado = resultado_agente
+
+    resultado = validar_resultado_agente(
+        estado,
+        thread_id=UUID(estado["thread_id"]),
+        turnos_esperados=1,
+        aprobado_esperado=None,
+    )
+
+    assert extraer_turno_resuelto(resultado, estado) is None
+
+
+@pytest.mark.parametrize(
+    "caso",
+    [
+        "sin_estado",
+        "sin_historial",
+        "decision_distinta",
+        "pregunta_distinta",
+        "respuesta_distinta",
+        "turno_distinto",
+    ],
+)
+def test_extraer_turno_resuelto_invalido(
+    resultado_agente: EstadoProducto,
+    caso: str,
+) -> None:
+    """Rechaza inconsistencias antes de escribir en PostgreSQL."""
+    estado = resultado_agente
+
+    estado["pedido_original"] = "¿Dónde reciclo una botella?"
+
+    estado["historial_turnos"] = registrar_turno(
+        estado,
+        aprobado=True,
+    )
+
+    estado.update({
+        "pendiente_hitl": False,
+        "approval_id": None,
+        "plan_aprobado": True,
+        "done": True,
+    })
+
+    resultado = validar_resultado_agente(
+        estado,
+        thread_id=UUID(estado["thread_id"]),
+        turnos_esperados=1,
+        aprobado_esperado=True,
+    )
+
+    if caso == "sin_estado":
+        estado = None
+
+    elif caso == "sin_historial":
+        estado["historial_turnos"] = []
+
+    elif caso == "decision_distinta":
+        estado["historial_turnos"][-1]["aprobado"] = False
+
+    elif caso == "pregunta_distinta":
+        estado["historial_turnos"][-1]["pedido"] = "Otra pregunta."
+
+    elif caso == "respuesta_distinta":
+        estado["historial_turnos"][-1]["respuesta"] = "Otra respuesta."
+
+    elif caso == "turno_distinto":
+        estado["turnos_consumidos"] = 2
+
+    with pytest.raises(ApiError) as error:
+        extraer_turno_resuelto(resultado, estado)
+
+    assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR
+
+
+@pytest.mark.parametrize("falla", [False, True])
+def test_executor_registra_admision(
+    recursos_ejecucion,
+    contexto_free,
+    falla: bool,
+) -> None:
+    """Registra la admisión antes de comenzar la tarea."""
+    ejecutor, _, _ = recursos_ejecucion
+
+    registro = Mock()
+    secuencia = Mock()
+
+    secuencia.attach_mock(registro, "registrar")
+
+    tarea = Mock(
+        return_value="resultado válido",
+        side_effect=(
+            ApiError(ErrorCode.INTERNAL_SERVER_ERROR)
+            if falla
+            else None
+        ),
+    )
+
+    secuencia.attach_mock(tarea, "ejecutar")
+
+    with ExitStack() as recursos:
+        if falla:
+            with pytest.raises(ApiError) as error:
+                ejecutor.ejecutar(
+                    tarea,
+                    recursos,
+                    thread_id=uuid4(),
+                    contexto_cuota=contexto_free,
+                    al_admitir=registro,
+                )
+
+            assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR
+
+        else:
+            resultado = ejecutor.ejecutar(
+                tarea,
+                recursos,
+                thread_id=uuid4(),
+                contexto_cuota=contexto_free,
+                al_admitir=registro,
+            )
+
+            assert resultado == "resultado válido"
+
+    registro.assert_called_once_with()
+    tarea.assert_called_once()
+
+    assert [
+        llamada[0]
+        for llamada in secuencia.mock_calls
+    ] == ["registrar", "ejecutar"]
+
+
+def test_executor_fallo_registro_admision(
+    recursos_ejecucion,
+    contexto_free,
+) -> None:
+    """Impide ejecutar el agente si falla el registro autorizado."""
+    ejecutor, _, _ = recursos_ejecucion
+
+    registro = Mock(
+        side_effect=ApiError(ErrorCode.SERVICE_UNAVAILABLE),
+    )
+
+    tarea = Mock()
+
+    with pytest.raises(ApiError) as error:
+        with ExitStack() as recursos:
+            ejecutor.ejecutar(
+                tarea,
+                recursos,
+                thread_id=uuid4(),
+                contexto_cuota=contexto_free,
+                al_admitir=registro,
+            )
+
+    assert error.value.code == ErrorCode.SERVICE_UNAVAILABLE
+
+    registro.assert_called_once_with()
+    tarea.assert_not_called()
+
+
