@@ -286,7 +286,7 @@ Con PostgreSQL, las dependencias, las variables de entorno y ChromaDB disponible
 python -m uvicorn api.main:app \
   --host 127.0.0.1 \
   --port 8000 \
-  --workers 1 \ 
+  --workers 1 \
   --no-access-log
 ```
 
