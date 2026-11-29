@@ -3,20 +3,27 @@
 from math import asin, cos, isfinite, radians, sin, sqrt
 
 import requests
+import logging
+from time import perf_counter
 
 from langchain_core.tools import tool
 
+from src.observability import registrar_evento
 from src.retrieve import _abrir_coleccion
 from src.retrieve_structured import consultar_puntos_limpios_locales
 
 from config import (
     API_PUNTOS_LIMPIOS_URL,
-    API_TIMEOUT_SECONDS,
     API_RESULT_RECORD_COUNT,
+    API_TIMEOUT_SECONDS,
     GEO_DEFAULT_RADIUS_METERS,
-    GEO_MIN_RADIUS_METERS,
+    GEO_MAX_LATITUDE,
+    GEO_MAX_LONGITUDE,
     GEO_MAX_RADIUS_METERS,
     GEO_MAX_RESULTS,
+    GEO_MIN_LATITUDE,
+    GEO_MIN_LONGITUDE,
+    GEO_MIN_RADIUS_METERS,
 )
 
 TIPOS_PUNTOS_LIMPIOS = {
@@ -25,6 +32,21 @@ TIPOS_PUNTOS_LIMPIOS = {
     "movil": "Móvil",
     "proximidad": "Proximidad",
 }
+
+
+def _coordenada_valida(
+    valor: object,
+    minimo: float,
+    maximo: float,
+) -> bool:
+    """Comprueba el tipo, rango y finitud de una coordenada."""
+
+    return (
+        isinstance(valor, (int, float))
+        and not isinstance(valor, bool)
+        and minimo <= valor <= maximo
+        and isfinite(valor)
+    )
 
 
 def _consultar_api_puntos_limpios(
@@ -46,16 +68,13 @@ def _consultar_api_puntos_limpios(
 
     # Validación de coordenadas.
     for nombre, valor, minimo, maximo in (
-        ("latitud", latitud, -90, 90),
-        ("longitud", longitud, -180, 180),
+        ("latitud", latitud, GEO_MIN_LATITUDE, GEO_MAX_LATITUDE),
+        ("longitud", longitud, GEO_MIN_LONGITUDE, GEO_MAX_LONGITUDE),
     ):
-        if (
-            isinstance(valor, bool)
-            or not isinstance(valor, (int, float))
-            or not isfinite(valor)
-            or not minimo <= valor <= maximo
-        ):
-            raise ValueError(f"{nombre} no es una coordenada válida.")
+        if not _coordenada_valida(valor, minimo, maximo):
+            raise ValueError(
+                f"{nombre} no es una coordenada válida."
+            )
 
     # Validación del radio.
     if (
@@ -169,15 +188,17 @@ def _normalizar_registro_api(registro: dict) -> dict | None:
         longitud = atributos.get("LONGITUD")
 
     # Comprobar coordenadas numéricas y finitas.
-    if (
-        isinstance(latitud, bool)
-        or not isinstance(latitud, (int, float))
-        or not isfinite(latitud)
-        or not -90 <= latitud <= 90
-        or isinstance(longitud, bool)
-        or not isinstance(longitud, (int, float))
-        or not isfinite(longitud)
-        or not -180 <= longitud <= 180
+    if not (
+        _coordenada_valida(
+            latitud,
+            GEO_MIN_LATITUDE,
+            GEO_MAX_LATITUDE,
+        )
+        and _coordenada_valida(
+            longitud,
+            GEO_MIN_LONGITUDE,
+            GEO_MAX_LONGITUDE,
+        )
     ):
         return None
 
@@ -311,10 +332,14 @@ def buscar_puntos_limpios_cercanos(
     configurado e identifica la fuente utilizada.
     """
 
-    tipo_normalizado = tipo.strip().lower() if isinstance(tipo, str) else tipo
+    tipo_normalizado = (
+        tipo.strip().lower() if isinstance(tipo, str) else tipo
+    )
+    avisos: list[str] = []
+
+    inicio = perf_counter()
 
     try:
-        # Fuente principal: API municipal.
         registros = _consultar_api_puntos_limpios(
             latitud=latitud,
             longitud=longitud,
@@ -323,26 +348,60 @@ def buscar_puntos_limpios_cercanos(
         )
 
     except RuntimeError:
-        # Solo se activa ante fallos técnicos de la API.
-        # Los errores de validación siguen propagándose.
+        registrar_evento(
+            "provider_failed",
+            nivel=logging.ERROR,
+            ambitos=("arcgis", "puntos_limpios"),
+            duration_ms=(perf_counter() - inicio) * 1000,
+        )
 
+        puntos = None
+
+    else:
+        registrar_evento(
+            "provider_completed",
+            ambitos=("arcgis", "puntos_limpios"),
+            duration_ms=(perf_counter() - inicio) * 1000,
+        )
+
+        puntos = _preparar_puntos_cercanos(
+            registros,
+            latitud,
+            longitud,
+        )
+
+        if registros and not puntos:
+            puntos = None
+
+        elif len(puntos) < len(registros):
+            descartados = len(registros) - len(puntos)
+            avisos.append(
+                f"Se descartaron {descartados} registros inválidos "
+                "de la API municipal."
+            )
+
+    if puntos is None:
+        registrar_evento(
+            "geographic_fallback",
+            nivel=logging.WARNING,
+            ambitos=("arcgis", "chromadb"),
+        )
         registros_locales = consultar_puntos_limpios_locales(
-            abrir_coleccion=_abrir_coleccion
+            abrir_coleccion=_abrir_coleccion,
+            avisos=avisos,
         )
 
         equivalencias = {
             "todos": {"Fijo", "Móvil", "Móvil 24h", "Proximidad"},
             "fijo": {"Fijo"},
-            "movil": {"Móvil", "Móvil 24h"},
+            "movil": {"Móvil"},
             "proximidad": {"Proximidad"},
         }
 
         tipos_permitidos = equivalencias[tipo_normalizado]
-
         puntos = []
 
         for punto in registros_locales:
-
             if punto["tipo"] not in tipos_permitidos:
                 continue
 
@@ -361,21 +420,16 @@ def buscar_puntos_limpios_cercanos(
                 "distancia_metros": round(distancia, 2),
             })
 
-        puntos.sort(
-            key=lambda punto: punto["distancia_metros"]
-        )
+        puntos.sort(key=lambda punto: punto["distancia_metros"])
 
         fuente = "corpus_local"
-
-    else:
-        # La API respondió correctamente.
-        # Los errores de procesamiento no activan el fallback.
-        puntos = _preparar_puntos_cercanos(
-            registros,
-            latitud,
-            longitud,
+        avisos.insert(
+            0,
+            "Datos del corpus local indexado; "
+            "pueden estar desactualizados.",
         )
 
+    else:
         fuente = "api"
 
     # Comprobación final del radio, también para la API.
@@ -393,11 +447,6 @@ def buscar_puntos_limpios_cercanos(
         # Candidatos adicionales para priorizar horarios sin sacrificar
         # el contrato original de 10 puntos más cercanos para la UI.
         "puntos_candidatos": cercanos[:GEO_MAX_RESULTS * 6],
-        "aviso": (
-            "Datos del corpus local indexado; "
-            "pueden estar desactualizados."
-            if fuente == "corpus_local"
-            else None
-        ),
+        "aviso": " ".join(avisos) or None,
     }
 

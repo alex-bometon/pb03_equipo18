@@ -15,6 +15,7 @@ from google.genai import types
 from config import (
     CHROMA_COLLECTION_NAME,
     CHROMA_DIR,
+    CHROMA_DISTANCE,
     EMBEDDING_DIMENSIONS,
     EMBEDDING_MODEL,
     MAX_TOP_K_RETRIEVAL as MAX_TOP_K,
@@ -28,6 +29,7 @@ from src.text_utils import (
     normalizar_distrito as _normalizar_distrito,
     normalizar_texto as _normalizar_texto,
 )
+from src.observability import observar_llamada
 
 
 FUENTE_CATALOGO = _structured.FUENTE_CATALOGO
@@ -73,17 +75,22 @@ def _generar_embedding_pregunta(pregunta: str) -> list[float]:
 
     try:
         try:
-            respuesta = cliente.models.embed_content(
+            respuesta = observar_llamada(
+                "gemini",
+                "embedding_consulta",
+                cliente.models.embed_content,
                 model=EMBEDDING_MODEL,
                 contents=pregunta,
                 config=types.EmbedContentConfig(
                     output_dimensionality=EMBEDDING_DIMENSIONS,
                 ),
             )
+
         except Exception as exc:
             raise RuntimeError(
                 "No se pudo generar el embedding con Gemini."
             ) from exc
+
     finally:
         cliente.close()
 
@@ -121,6 +128,24 @@ def _abrir_coleccion():
         raise ValueError("La colección de ChromaDB está vacía.")
 
     return coleccion, total
+
+def comprobar_coleccion() -> None:
+    """Comprueba la disponibilidad y compatibilidad del índice."""
+    coleccion, _ = _abrir_coleccion()
+
+    metadatos = coleccion.metadata or {}
+
+    esperados = {
+        "embedding_model": EMBEDDING_MODEL,
+        "embedding_dimensions": EMBEDDING_DIMENSIONS,
+        "distance_metric": CHROMA_DISTANCE,
+    }
+
+    if any(
+        metadatos.get(campo) != valor
+        for campo, valor in esperados.items()
+    ):
+        raise RuntimeError("La colección vectorial es incompatible.")
 
 
 # ---------------------------------------------------------

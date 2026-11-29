@@ -1,6 +1,7 @@
 """Pruebas de las decisiones temporales y geográficas, sin red ni Gemini."""
 
 from src.agent_schedule import (
+    FUENTE_HORARIO_VIDRIO,
     _dias_permitidos,
     _situacion_punto,
     anexos_temporales,
@@ -10,6 +11,8 @@ from src.agent_schedule import (
     tipo_punto_documentado,
 )
 from datetime import datetime
+
+from config import FUENTES_OFICIALES
 
 
 def _base(pedido="¿Dónde tiro una botella de vidrio?", ubicacion=None):
@@ -42,6 +45,12 @@ def test_vidrio_hora_permitida_y_fuente_oficial():
     texto, fuentes = anexos_temporales(estado)
     assert "dentro del horario permitido" in texto
     assert "NORMA-VIDRIO" in [f["chunk_id"] for f in fuentes]
+    referencia = next(
+        fuente for fuente in fuentes
+        if fuente["chunk_id"] == "NORMA-VIDRIO"
+    )
+
+    assert referencia["path"] == FUENTE_HORARIO_VIDRIO
 
 
 def test_vidrio_noche_fuera_de_horario():
@@ -124,7 +133,7 @@ def test_geo_dia_cerrado_y_horario_desconocido():
 
 
 def test_rag_horario_documental_movil_con_citas():
-    estado = _base("¿Qué horario tiene el punto limpio móvil de Calle Ejemplo?")
+    estado = _base("¿Está abierto ahora el punto limpio móvil de Calle Ejemplo?")
     estado["evidencias"] = [{
         "rol": "puntos", "herramienta": "consultar_rag",
         "datos": {
@@ -149,7 +158,7 @@ def test_rag_horario_documental_movil_con_citas():
 
 
 def test_rag_horario_no_evaluable_sin_hora_completa():
-    estado = _base("¿Qué horario tiene el punto limpio móvil de Calle Ejemplo?")
+    estado = _base("¿Está abierto ahora el punto limpio móvil de Calle Ejemplo?")
     estado["evidencias"] = [{
         "rol": "puntos", "herramienta": "consultar_rag",
         "datos": {
@@ -189,6 +198,11 @@ def test_modalidad_compatible_documentada():
                   "Las pilas se depositan en el punto limpio móvil [C1].")
     assert tipo_punto_documentado(estado) == "movil"
     estado["evidencias"][0]["datos"]["respuesta"] = (
-        "Punto limpio fijo o punto limpio móvil [C1]."
+        "Las pilas se depositan en el punto limpio fijo "
+        "o en el punto limpio móvil [C1]."
     )
     assert tipo_punto_documentado(estado) == "todos"
+
+def test_fuente_horario_vidrio_centralizada():
+    """Comprueba la procedencia de la referencia normativa."""
+    assert (FUENTE_HORARIO_VIDRIO == FUENTES_OFICIALES["fraccion_vidrio.html"])
