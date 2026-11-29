@@ -23,6 +23,7 @@ from api.schemas import (
     ErrorOut,
     FuenteOut,
     GeografiaOut,
+    HealthOut,
     LoginOut,
     MessageOut,
     PuntoLimpioOut,
@@ -2726,3 +2727,180 @@ def test_mostrar_historial_sin_mensajes(interfaz):
 
     interfaz["info"].assert_called_once()
     interfaz["chat_message"].assert_not_called()
+
+
+def test_comprobar_backend_disponible(sesion, cliente):
+    cliente.health.return_value = HealthOut(
+        status="ok",
+        storage="postgres",
+    )
+
+    app._comprobar_backend(cliente)
+
+    assert sesion["rt_estado_backend"] == "disponible"
+
+    cliente.health.assert_called_once_with()
+
+
+def test_comprobar_backend_no_disponible(sesion, cliente):
+    cliente.health.side_effect = ErrorTransporte(
+        timeout=True,
+    )
+
+    app._comprobar_backend(cliente)
+
+    assert sesion["rt_estado_backend"] == "no confirmado"
+    assert sesion["rt_hilo_disponible"] is True
+
+
+def test_rerun_conserva_estado_backend(sesion):
+    sesion["rt_estado_backend"] = "disponible"
+
+    app._iniciar_sesion()
+
+    assert sesion["rt_estado_backend"] == "disponible"
+
+
+def test_registrar_error_diagnostico_http(sesion):
+    request_id = "550e8400-e29b-41d4-a716-446655440010"
+
+    error = ErrorHTTP(
+        429,
+        ErrorOut(
+            code=ErrorCode.RATE_LIMIT_EXCEEDED,
+            message="Contenido sensible ficticio.",
+            request_id=request_id,
+        ),
+        retry_after=30,
+    )
+
+    app._registrar_error_diagnostico(error)
+
+    assert sesion["rt_ultimo_error"] == {
+        "tipo": "ErrorHTTP",
+        "status_code": 429,
+        "code": "RATE_LIMIT_EXCEEDED",
+        "request_id": request_id,
+    }
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_registrar_error_diagnostico_transporte(
+    sesion,
+    timeout,
+):
+    app._registrar_error_diagnostico(
+        ErrorTransporte(timeout=timeout),
+    )
+
+    assert sesion["rt_ultimo_error"] == {
+        "tipo": "ErrorTransporte",
+        "timeout": timeout,
+    }
+
+
+def test_diagnostico_respuesta_incompatible(sesion):
+    app._registrar_error_diagnostico(
+        RespuestaIncompatible(200),
+    )
+
+    assert sesion["rt_ultimo_error"] == {
+        "tipo": "RespuestaIncompatible",
+    }
+
+
+def test_nueva_conversacion_invalida_widgets(sesion):
+    version_contexto = sesion["rt_version_contexto"]
+    version_imagen = sesion["rt_version_imagen"]
+
+    sesion["rt_ultimo_error"] = {
+        "tipo": "ErrorTransporte",
+    }
+
+    app._nueva_conversacion()
+
+    assert sesion["rt_version_contexto"] == (
+        version_contexto + 1
+    )
+
+    assert sesion["rt_version_imagen"] == (
+        version_imagen + 1
+    )
+
+    assert sesion["rt_ultimo_error"] is None
+    assert sesion["rt_usar_ubicacion"] is False
+    assert sesion["rt_latitud"] is None
+    assert sesion["rt_longitud"] is None
+
+
+@pytest.mark.parametrize(
+    "clase",
+    ["info", "error", "success"],
+)
+def test_mostrar_aviso_una_vez(
+    sesion,
+    monkeypatch,
+    clase,
+):
+    componente = Mock()
+
+    monkeypatch.setattr(
+        app.st,
+        clase,
+        componente,
+    )
+
+    sesion["rt_aviso"] = (
+        clase,
+        "Mensaje de prueba.",
+    )
+
+    app._mostrar_aviso()
+    app._mostrar_aviso()
+
+    componente.assert_called_once_with(
+        "Mensaje de prueba.",
+    )
+
+    assert sesion["rt_aviso"] is None
+
+
+def test_enviar_consulta(
+    cuenta_anonima,
+    cliente,
+    propuesta,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        app.st,
+        "spinner",
+        MagicMock(),
+    )
+
+    rerun = Mock()
+
+    monkeypatch.setattr(
+        app.st,
+        "rerun",
+        rerun,
+    )
+
+    cliente.ask.return_value = propuesta
+
+    version = cuenta_anonima["rt_version_accion"]
+
+    app._enviar_consulta(
+        cliente,
+        "¿Dónde tiro las pilas?",
+    )
+
+    cliente.ask.assert_called_once()
+    rerun.assert_called_once()
+
+    assert cuenta_anonima["rt_version_accion"] == (
+        version + 1
+    )
+
+    app._iniciar_sesion()
+
+    cliente.ask.assert_called_once()

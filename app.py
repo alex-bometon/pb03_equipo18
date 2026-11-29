@@ -120,6 +120,10 @@ def _iniciar_sesion() -> None:
         "rt_historial": [],
         "rt_historial_hilo": None,
         "rt_historial_mensajes": [],
+        "rt_version_contexto": 0,
+        "rt_version_accion": 0,
+        "rt_estado_backend": "sin comprobar",
+        "rt_ultimo_error": None,
     }
 
     for clave, valor in valores.items():
@@ -138,11 +142,14 @@ def _limpiar_contexto() -> None:
         "rt_latitud": None,
         "rt_longitud": None,
         "rt_aviso": None,
+        "rt_ultimo_error": None,
     })
 
     st.session_state["rt_version_imagen"] += 1
 
     _limpiar_historial()
+
+    st.session_state["rt_version_contexto"] += 1
 
 
 def _nueva_conversacion() -> None:
@@ -172,15 +179,22 @@ def _limpiar_autenticacion() -> None:
 
 def _mostrar_aviso() -> None:
     """Muestra una sola vez el aviso de la acción anterior."""
-    aviso = st.session_state.rt_aviso
+    sesion = st.session_state
+    aviso = sesion["rt_aviso"]
+
     if aviso is None:
         return
+
     clase, mensaje = aviso
-    st.session_state.rt_aviso = None
+
+    sesion["rt_aviso"] = None
+
     if clase == "error":
         st.error(mensaje)
+
     elif clase == "success":
         st.success(mensaje)
+
     else:
         st.info(mensaje)
 
@@ -194,6 +208,18 @@ def _actualizar_estado(resultado: AskOut) -> None:
     """Conserva el resultado público confirmado por el backend."""
     st.session_state["rt_estado"] = resultado
     st.session_state["rt_thread_id"] = resultado.thread_id
+
+
+def _comprobar_backend(cliente: ApiClient) -> None:
+    """Actualiza el último estado de disponibilidad del backend."""
+    try:
+        cliente.health()
+
+    except ErrorCliente:
+        st.session_state["rt_estado_backend"] = "no confirmado"
+
+    else:
+        st.session_state["rt_estado_backend"] = "disponible"
 
 
 # =========================================================
@@ -651,6 +677,24 @@ def _mensaje_error_cliente(error: ErrorCliente) -> str:
 
     return "Se ha producido un error de comunicación."
 
+
+def _registrar_error_diagnostico(error: ErrorCliente) -> None:
+    """Conserva únicamente metadatos seguros del error."""
+    datos = {"tipo": type(error).__name__}
+
+    if isinstance(error, ErrorHTTP):
+        datos.update({
+            "status_code": error.status_code,
+            "code": error.error.code.value,
+            "request_id": error.error.request_id,
+        })
+
+    elif isinstance(error, ErrorTransporte):
+        datos["timeout"] = error.timeout
+
+    st.session_state["rt_ultimo_error"] = datos
+
+
 def _gestionar_error_acceso(error: ErrorCliente) -> None:
     """Presenta errores y elimina las sesiones invalidadas."""
     mensaje = _mensaje_error_cliente(error)
@@ -665,10 +709,14 @@ def _gestionar_error_acceso(error: ErrorCliente) -> None:
         }
     ):
         _limpiar_autenticacion()
+        _registrar_error_diagnostico(error)
 
         st.session_state["rt_aviso"] = ("error", mensaje)
 
         st.rerun()
+        return
+
+    _registrar_error_diagnostico(error)
 
     st.error(mensaje)
 
@@ -733,6 +781,7 @@ def _gestionar_error_operativo(error: ErrorCliente) -> None:
             ErrorCode.PENDING_APPROVAL,
             ErrorCode.NO_PENDING_APPROVAL,
             ErrorCode.STALE_APPROVAL,
+            ErrorCode.INSUFFICIENT_PERMISSIONS,
         }:
             sesion["rt_hilo_disponible"] = False
 
@@ -752,6 +801,8 @@ def _gestionar_error_operativo(error: ErrorCliente) -> None:
             " El estado de la operación no está confirmado. "
             "Inicia una nueva conversación."
         )
+
+    _registrar_error_diagnostico(error)
 
     sesion["rt_aviso"] = ("error", mensaje)
 
@@ -773,6 +824,8 @@ def _gestionar_error_historial(error: ErrorCliente) -> None:
         }:
             _gestionar_error_operativo(error)
             return
+        
+    _registrar_error_diagnostico(error)
 
     st.session_state["rt_aviso"] = (
         "error",
@@ -1181,6 +1234,26 @@ def _dibujar_autenticacion(cliente: ApiClient) -> None:
     st.divider()
 
 
+def _dibujar_conectividad(cliente: ApiClient) -> None:
+    """Presenta la disponibilidad conocida del servicio."""
+    sesion = st.session_state
+
+    actualizar = st.button(
+        "Comprobar conexión",
+        key="rt_comprobar_backend",
+        use_container_width=True,
+    )
+
+    if actualizar or sesion["rt_estado_backend"] == "sin comprobar":
+        _comprobar_backend(cliente)
+
+    if sesion["rt_estado_backend"] == "disponible":
+        st.caption("Backend disponible en la última comprobación.")
+
+    else:
+        st.warning("No se ha podido confirmar la disponibilidad del backend.")
+
+
 # =========================================================
 # ENTRADAS E IMÁGENES
 # =========================================================
@@ -1235,58 +1308,6 @@ def _ubicacion() -> UbicacionIn | None:
         raise ValueError("Debes introducir ambas coordenadas.")
 
     return UbicacionIn(latitud=latitud, longitud=longitud)
-
-
-def _guardar_imagen(archivo: Any) -> Path | None:
-    """Valida el archivo y lo coloca temporalmente dentro de assets/."""
-    if archivo is None:
-        return None
-
-    if archivo.size > IMAGE_MAX_BYTES:
-        raise ValueError("La imagen supera el límite de 5 MiB.")
-
-    contenido = archivo.getvalue()
-    if not contenido or len(contenido) > IMAGE_MAX_BYTES:
-        raise ValueError("La imagen está vacía o supera el tamaño permitido.")
-
-    try:
-        with Image.open(BytesIO(contenido)) as imagen:
-            formato = imagen.format
-            if formato not in IMAGE_ALLOWED_FORMATS:
-                raise ValueError("Solo se admiten imágenes JPEG o PNG.")
-            if imagen.width * imagen.height > IMAGE_MAX_PIXELS:
-                raise ValueError("La imagen supera los 16 megapíxeles.")
-            imagen.verify()
-    except (UnidentifiedImageError, OSError) as exc:
-        raise ValueError("El archivo no es una imagen válida.") from exc
-
-    extension = ".png" if formato == "PNG" else ".jpg"
-    directorio = ASSETS_DIR / ".streamlit_temporal"
-    directorio.mkdir(parents=True, exist_ok=True)
-    ruta = directorio / f"{uuid4().hex}{extension}"
-    ruta.write_bytes(contenido)
-    return ruta
-
-
-def _limpiar_imagen(ruta: Path | None) -> None:
-    """Elimina la copia temporal sin afectar los ejemplos del repositorio."""
-    if ruta is not None:
-        try:
-            ruta.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def _datos_geograficos(estado: EstadoProducto) -> list[dict[str, Any]]:
-    """Conserva resultados reales de la herramienta geográfica."""
-    resultados = []
-    for evidencia in estado.get("evidencias", []):
-        if evidencia.get("herramienta") != "buscar_puntos_limpios_cercanos":
-            continue
-        datos = evidencia.get("datos")
-        if isinstance(datos, dict):
-            resultados.append(deepcopy(datos))
-    return resultados
 
 
 def _instantanea_respuesta(resultado: AskOut) -> dict[str, Any]:
@@ -1880,9 +1901,11 @@ def _mostrar_diagnostico(estado: AskOut | None) -> None:
         st.markdown("**Estado operativo local**")
 
         st.json({
+            "backend": sesion["rt_estado_backend"],
             "thread_id": sesion["rt_thread_id"],
             "hilo_disponible": sesion["rt_hilo_disponible"],
             "peticion_en_curso": sesion["rt_peticion_en_curso"],
+            "ultimo_error": sesion["rt_ultimo_error"],
         })
 
         if estado is None:
@@ -1914,158 +1937,225 @@ def _mostrar_diagnostico(estado: AskOut | None) -> None:
 # =========================================================
 
 
-def _dibujar_sidebar() -> Any:
-    """Devuelve el adjunto vigente; los parámetros no alteran config.py."""
-    estado = _estado()
+def _dibujar_ubicacion(bloqueado: bool) -> None:
+    """Recoge coordenadas manuales mediante controles independientes."""
+    sesion = st.session_state
+    version = sesion["rt_version_contexto"]
+
+    st.markdown("### Ubicación voluntaria")
+
+    sesion["rt_usar_ubicacion"] = st.checkbox(
+        "Aportar coordenadas",
+        value=sesion["rt_usar_ubicacion"],
+        key=f"rt_ui_ubicacion_{version}",
+        disabled=bloqueado,
+        help="Introduce manualmente la ubicación que deseas utilizar.",
+    )
+
+    if not sesion["rt_usar_ubicacion"]:
+        sesion["rt_latitud"] = None
+        sesion["rt_longitud"] = None
+        return
+
+    sesion["rt_latitud"] = st.number_input(
+        "Latitud",
+        min_value=float(GEO_MIN_LATITUDE),
+        max_value=float(GEO_MAX_LATITUDE),
+        value=None,
+        step=0.000001,
+        format="%.6f",
+        key=f"rt_ui_latitud_{version}",
+        disabled=bloqueado,
+    )
+
+    sesion["rt_longitud"] = st.number_input(
+        "Longitud",
+        min_value=float(GEO_MIN_LONGITUDE),
+        max_value=float(GEO_MAX_LONGITUDE),
+        value=None,
+        step=0.000001,
+        format="%.6f",
+        key=f"rt_ui_longitud_{version}",
+        disabled=bloqueado,
+    )
+
+    st.caption(
+        "Las coordenadas no se obtienen automáticamente "
+        "del dispositivo."
+    )
+
+
+
+def _dibujar_sidebar(cliente: ApiClient) -> Any:
+    """Presenta autenticación, preferencias y adjuntos."""
+    sesion = st.session_state
+    archivo = None
+
     with st.sidebar:
-        if estado["pendiente_hitl"] and not estado["error"]:
-            st.markdown("### Decisión humana · HITL")
-            st.caption("Revisa el plan antes de aprobar o rechazar.")
-            aceptar, rechazar = st.columns(2)
-            if aceptar.button(
-                "Aprobar", key="rt_sidebar_aprobar",
-                type="primary", use_container_width=True,
-            ):
-                _resolver_hitl(True)
-                st.rerun()
-            if rechazar.button(
-                "Rechazar", key="rt_sidebar_rechazar",
+        _dibujar_conectividad(cliente)
+
+        st.divider()
+
+        _dibujar_autenticacion(cliente)
+
+        if _credenciales_asistente() is not None:
+            st.markdown("## Conversación")
+
+            thread_id = sesion["rt_thread_id"]
+
+            if thread_id is None:
+                st.caption("Todavía no existe un hilo operativo.")
+
+            else:
+                st.caption(f"Hilo: {thread_id[:12]}…")
+
+            if st.button(
+                "Nueva conversación",
+                key="rt_nueva_conversacion",
+                type="primary",
                 use_container_width=True,
+                disabled=sesion["rt_peticion_en_curso"],
             ):
-                _resolver_hitl(False)
+                _nueva_conversacion()
                 st.rerun()
+
+            bloqueado = _motivo_bloqueo_consulta() is not None
+
+            version = sesion["rt_version_contexto"]
+
+            st.markdown("### Configuración")
+
+            sesion["rt_max_steps"] = st.slider(
+                "Rondas LLM por especialista",
+                min_value=1,
+                max_value=MAX_STEPS_LIMIT,
+                value=sesion["rt_max_steps"],
+                key=f"rt_ui_max_steps_{version}",
+                disabled=bloqueado,
+            )
+
             st.divider()
 
-        st.markdown("## Sesión")
-        st.caption(f"Hilo: `{st.session_state.rt_thread_id[:12]}…`")
-        if st.button(
-            "Nueva conversación",
-            use_container_width=True,
-            type="primary",
-        ):
-            _nueva_conversacion()
-            st.rerun()
+            _dibujar_ubicacion(bloqueado)
 
-        st.markdown("### Límites de conversación")
-        st.slider(
-            "Máximo de turnos",
-            min_value=1,
-            max_value=MAX_TURNS_LIMIT,
-            key="rt_max_turns",
-            disabled=estado["turnos_consumidos"] > 0,
-            help="Solo se puede cambiar antes del primer mensaje "
-            "o al crear una nueva conversación.",
-        )
-        st.slider(
-            "Rondas LLM por especialista",
-            min_value=1,
-            max_value=MAX_STEPS_LIMIT,
-            key="rt_max_steps",
-            disabled=estado["pendiente_hitl"] or estado["done"],
-            help="Es el límite por especialista para el próximo turno. "
-            "Un valor menor reduce exploración y consumo potencial.",
-        )
-        if estado["turnos_consumidos"] == 0:
-            estado["max_turns"] = st.session_state.rt_max_turns
+            if _permite_imagen():
+                st.divider()
+
+                st.markdown("### Imagen")
+
+                archivo = st.file_uploader(
+                    "Adjuntar imagen de un residuo",
+                    type=["jpg", "jpeg", "png"],
+                    key=f"rt_imagen_{sesion['rt_version_imagen']}",
+                    disabled=bloqueado,
+                    help=(
+                        "El backend validará y adaptará "
+                        "la imagen cuando corresponda."
+                    ),
+                )
+
+                if archivo is not None:
+                    st.text(f"Archivo: {archivo.name}")
+
+                    st.caption(
+                        "La imagen se enviará con "
+                        "la siguiente consulta."
+                    )
 
         st.divider()
-        st.markdown("### Ubicación voluntaria")
-        st.checkbox(
-            "Aportar coordenadas",
-            key="rt_usar_ubicacion",
-            help="No se lee GPS ni se deduce tu ubicación. "
-            "Debes habilitar expresamente esta opción.",
-        )
-        if st.session_state.rt_usar_ubicacion:
-            st.number_input(
-                "Latitud",
-                min_value=float(GEO_MIN_LATITUDE),
-                max_value=float(GEO_MAX_LATITUDE),
-                format="%.6f",
-                key="rt_latitud",
-            )
-            st.number_input(
-                "Longitud",
-                min_value=float(GEO_MIN_LONGITUDE),
-                max_value=float(GEO_MAX_LONGITUDE),
-                format="%.6f",
-                key="rt_longitud",
-            )
-            st.caption(
-                "Los valores iniciales son solo un ejemplo: centro "
-                "de Madrid. Introduce las coordenadas que quieras usar."
-            )
 
-        st.divider()
-        st.markdown("### Imagen para la siguiente consulta")
-        archivo = st.file_uploader(
-            "Adjuntar imagen de un residuo",
-            type=["jpg", "jpeg", "png"],
-            key=f"rt_imagen_{st.session_state.rt_version_imagen}",
-            help="JPEG/PNG de hasta 5 MiB y 16 megapíxeles.",
-        )
-        if archivo is not None:
-            st.image(archivo, caption=archivo.name)
-            st.caption(
-                "El archivo se utiliza en la siguiente consulta; "
-                "su copia temporal se elimina al terminar."
-            )
-
-        st.divider()
         st.markdown("### Visualización")
-        st.checkbox("Mostrar mapas", key="rt_mostrar_mapa")
-        st.checkbox("Mostrar depuración", key="rt_mostrar_debug")
-        st.caption(
-            "Los límites ajustables se envían al orquestador. "
-            "No se cambian credenciales, modelos ni reglas de seguridad."
+
+        sesion["rt_mostrar_mapa"] = st.checkbox(
+            "Mostrar mapas",
+            value=True,
+            key="rt_ui_mapa",
         )
-        st.caption(
-            "Memoria de conversaciones solo durante la ejecución "
-            "del servidor (MemorySaver)."
+
+        sesion["rt_mostrar_debug"] = st.checkbox(
+            "Mostrar diagnóstico",
+            value=False,
+            key="rt_ui_debug",
         )
+
     return archivo
 
 
+def _enviar_consulta(
+    cliente: ApiClient,
+    mensaje: str,
+    archivo: Any = None,
+) -> None:
+    """Procesa una acción explícita y renueva sus controles."""
+    st.session_state["rt_version_accion"] += 1
+
+    with st.spinner("Analizando la consulta con ReciclaTÍA..."):
+        _consultar(cliente, mensaje, archivo)
+
+    st.rerun()
+
+
 def _dibujar_hitl(cliente: ApiClient) -> None:
-    """Presenta las decisiones disponibles para la propuesta activa."""
+    """Presenta las decisiones asociadas a la propuesta vigente."""
     if not _puede_resolver_hitl():
         return
+
+    estado = _estado()
+    sesion = st.session_state
+
+    if estado is None:
+        return
+
+    version = sesion["rt_version_accion"]
+    identificador = estado.approval_id
 
     st.markdown("### Revisión humana del plan")
 
     st.info(
-        "Aprobar registra la aceptación y finaliza el hilo. "
-        "No ejecuta acciones externas. Rechazar permite "
-        "reformular si quedan turnos disponibles."
+        "Aprobar finaliza la conversación. "
+        "Rechazar permite reformular si quedan turnos disponibles."
     )
 
     aceptar, rechazar = st.columns(2)
 
-    if aceptar.button(
+    aprobado = aceptar.button(
         "Aprobar plan",
         type="primary",
         use_container_width=True,
-        key="rt_aprobar",
-    ):
-        _resolver_hitl(cliente, True)
-        st.rerun()
+        key=f"rt_aprobar_{identificador}_{version}",
+    )
 
-    if rechazar.button(
+    rechazado = rechazar.button(
         "Rechazar plan",
         use_container_width=True,
-        key="rt_rechazar",
-    ):
-        _resolver_hitl(cliente, False)
+        key=f"rt_rechazar_{identificador}_{version}",
+    )
+
+    if aprobado or rechazado:
+        sesion["rt_version_accion"] += 1
+
+        with st.spinner("Registrando la decisión..."):
+            _resolver_hitl(cliente, aprobado)
+
         st.rerun()
+
 
 
 def main() -> None:
-    """Muestra el chat y procesa solamente interacciones explícitas."""
+    """Representa la interfaz y procesa acciones explícitas."""
     _iniciar_sesion()
-    archivo = _dibujar_sidebar()
-    estado = _estado()
+
+    try:
+        cliente = ApiClient()
+
+    except ValueError:
+        st.error("La configuración de API_BASE_URL no es válida.")
+        return
 
     st.markdown(ESTILOS, unsafe_allow_html=True)
+
+    archivo = _dibujar_sidebar(cliente)
+
     st.markdown(
         '<div class="rt-hero">'
         '<div class="rt-eyebrow">MADRID · RESIDUOS Y PUNTOS LIMPIOS</div>'
@@ -2075,96 +2165,99 @@ def main() -> None:
         '</div>',
         unsafe_allow_html=True,
     )
-    izquierda, medio, derecha = st.columns(3)
-    izquierda.metric(
-        "Turnos utilizados",
-        f"{estado['turnos_consumidos']}/{estado['max_turns']}",
-    )
-    medio.metric("Herramientas (turno)", estado["tool_calls_turno"])
-    if estado.get("error"):
-        situacion = "Error"
-    elif estado["pendiente_hitl"]:
-        situacion = "Revisión HITL"
-    elif estado["done"]:
-        situacion = "Finalizado"
-    else:
-        situacion = "Disponible"
-    derecha.metric("Estado", situacion)
+
+    sesion = st.session_state
+    estado = _estado()
 
     _mostrar_aviso()
-    if not st.session_state.rt_mensajes:
+
+    turnos = estado.turnos_consumidos if estado is not None else 0
+
+    motivo = _motivo_bloqueo_consulta()
+
+    if not sesion["rt_hilo_disponible"]:
+        situacion = "Hilo no disponible"
+
+    elif _credenciales_asistente() is None:
+        situacion = "Sin credencial activa"
+
+    elif sesion["rt_peticion_en_curso"]:
+        situacion = "Petición en curso"
+
+    elif _puede_resolver_hitl():
+        situacion = "Revisión HITL"
+
+    elif estado is not None and estado.done:
+        situacion = "Finalizado"
+
+    elif turnos >= MAX_TURNS_DEFAULT:
+        situacion = "Límite alcanzado"
+
+    elif motivo is not None:
+        situacion = "Bloqueado"
+
+    else:
+        situacion = "Disponible"
+
+    izquierda, derecha = st.columns(2)
+
+    izquierda.metric("Turnos utilizados", f"{turnos}/{MAX_TURNS_DEFAULT}")
+
+    derecha.metric("Estado", situacion)
+
+    _mostrar_historial_persistente(cliente)
+
+    version = sesion["rt_version_accion"]
+    contexto = sesion["rt_version_contexto"]
+
+    if not sesion["rt_mensajes"]:
         st.markdown("#### ¿Qué necesitas reciclar?")
+
         st.write(
-            "Describe un objeto, pregunta por un punto limpio o "
-            "adjunta una fotografía desde la barra lateral."
+            "Describe un residuo o consulta información "
+            "sobre los servicios municipales de Madrid."
         )
-        columnas = st.columns(3)
+
+        if _permite_imagen():
+            st.caption(
+                "También puedes adjuntar una imagen "
+                "desde la barra lateral."
+            )
+
+        columnas = st.columns(len(EJEMPLOS))
+
         for indice, ejemplo in enumerate(EJEMPLOS):
             if columnas[indice].button(
-                ejemplo, key=f"rt_ejemplo_{indice}",
+                ejemplo,
+                key=f"rt_ejemplo_{contexto}_{version}_{indice}",
                 use_container_width=True,
+                disabled=motivo is not None,
             ):
-                _consultar(ejemplo, archivo)
-                st.rerun()
+                _enviar_consulta(cliente, ejemplo, archivo)
 
-    _mostrar_historial()
+    _mostrar_chat()
 
-    if estado["pendiente_hitl"] and not estado["error"]:
-        st.divider()
-        st.markdown("### Revisión humana del plan")
-        st.info(
-            "Aprobar registra la aceptación y finaliza este hilo. "
-            "No ejecuta las comprobaciones propuestas ni produce "
-            "cambios fuera del sistema. Rechazar permite reformular "
-            "tu consulta en el mismo hilo."
-        )
-        aceptar, rechazar = st.columns(2)
-        if aceptar.button(
-            "Aprobar plan", type="primary",
-            use_container_width=True, key="rt_aprobar",
-        ):
-            _resolver_hitl(True)
-            st.rerun()
-        if rechazar.button(
-            "Rechazar plan", use_container_width=True,
-            key="rt_rechazar",
-        ):
-            _resolver_hitl(False)
-            st.rerun()
+    _dibujar_hitl(cliente)
 
-    if estado["done"]:
-        st.success(
-            "Conversación finalizada. Usa «Nueva conversación» "
-            "para realizar otra consulta."
-        )
-    elif estado.get("error") and not estado["pendiente_hitl"]:
-        st.warning(
-            "Este turno sufrió un fallo técnico. Si el checkpoint "
-            "quedó incompleto, inicia una nueva conversación."
-        )
-    elif estado["turnos_consumidos"] >= estado["max_turns"]:
-        st.warning("Límite de turnos alcanzado. Inicia otro hilo.")
+    if motivo is not None:
+        st.info(motivo)
 
     _mostrar_diagnostico(estado)
 
-    bloqueado = (
-        estado["pendiente_hitl"]
-        or estado["done"]
-        or estado["turnos_consumidos"] >= estado["max_turns"]
-    )
     entrada = st.chat_input(
         "Escribe tu consulta sobre reciclaje en Madrid...",
-        disabled=bloqueado,
-        max_chars=500,
+        key=f"rt_chat_{contexto}_{version}",
+        disabled=motivo is not None,
+        max_chars=MAX_PREGUNTA_CARACTERES,
     )
+
     if entrada and entrada.strip():
-        _consultar(entrada.strip(), archivo)
-        st.rerun()
+        _enviar_consulta(cliente, entrada, archivo)
 
     st.caption(
         "Información limitada a Madrid ciudad y a las fuentes "
-        "disponibles. La proximidad es en línea recta; los horarios "
-        "publicados no garantizan apertura real."
+        "disponibles. Las distancias son en línea recta y los "
+        "horarios publicados no garantizan la apertura actual."
     )
 
 
