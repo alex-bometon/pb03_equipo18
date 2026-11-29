@@ -37,11 +37,13 @@ from api.service import (
     PresupuestoEjecucion,
     ejecutar_consulta_admitida,
     ejecutar_turno_worker,
+    extraer_turno_resuelto,
     filtrar_entrada,
     identificar_entrada_visual,
     identificar_imagen_admitida,
     preparar_estado_ejecucion,
     recuperar_estado_operativo,
+    resolver_hitl_worker,
     validar_decision_hitl,
     validar_nuevo_turno,
     validar_resultado_agente,
@@ -57,7 +59,7 @@ from src.rag_intents import (
     MENSAJE_ACLARACION_HORARIO_MOVIL,
     MENSAJE_ACLARACION_PROXIMIDAD,
 )
-from src.state import EstadoProducto, crear_estado_producto
+from src.state import EstadoProducto, crear_estado_producto, registrar_turno
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -2746,6 +2748,7 @@ def test_ejecutar_turno_worker_respuesta_previa(
         contexto_free,
         uuid4(),
         "¿Dónde reciclo este residuo?",
+        auto_aprobar=True,
         estado=None,
         presupuesto=presupuesto,
         imagen_adaptada=(b"imagen adaptada", "PNG"),
@@ -2846,3 +2849,262 @@ def test_ejecutar_turno_worker_fallo(
         agente.assert_called_once()
 
     assert presupuesto.invalidar() is expuesto
+
+
+# =========================================================
+# RESOLUCIÓN HITL DENTRO DEL WORKER
+# =========================================================
+
+
+@pytest.mark.parametrize("aprobado", [True, False])
+def test_resolver_hitl_worker_valido(
+    monkeypatch: pytest.MonkeyPatch,
+    resultado_agente: EstadoProducto,
+    aprobado: bool,
+) -> None:
+    """Resuelve HITL sin incrementar el contador de turnos."""
+    thread_id = UUID(resultado_agente["thread_id"])
+    approval_id = resultado_agente["approval_id"]
+
+    estado_final = deepcopy(resultado_agente)
+
+    estado_final.update({
+        "pendiente_hitl": False,
+        "approval_id": None,
+        "plan_aprobado": aprobado,
+        "done": aprobado,
+    })
+
+    if not aprobado:
+        estado_final.update({
+            "plan": [],
+            "respuesta": "Plan rechazado.",
+            "abstencion": True,
+            "estado_evidencia": "insuficiente",
+        })
+
+    resolver = Mock(return_value=estado_final)
+
+    monkeypatch.setattr(servicio, "aprobar_plan", resolver)
+
+    presupuesto = PresupuestoEjecucion(60.0)
+
+    resultado, estado = resolver_hitl_worker(
+        resultado_agente,
+        thread_id,
+        aprobado=aprobado,
+        approval_id=approval_id,
+        presupuesto=presupuesto,
+    )
+
+    resolver.assert_called_once_with(
+        str(thread_id),
+        aprobado,
+        approval_id=approval_id,
+    )
+
+    assert isinstance(resultado, AskOut)
+    assert resultado.thread_id == str(thread_id)
+    assert resultado.plan_aprobado is aprobado
+    assert resultado.done is aprobado
+    assert resultado.pendiente_hitl is False
+    assert resultado.approval_id is None
+    assert resultado.turnos_consumidos == 1
+
+    assert estado is estado_final
+    assert presupuesto.invalidar() is True
+
+
+@pytest.mark.parametrize("antes", [True, False])
+def test_resolver_hitl_worker_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    resultado_agente: EstadoProducto,
+    antes: bool,
+) -> None:
+    """Impide iniciar o aceptar una resolución HITL fuera de plazo."""
+    ahora = 0.0
+
+    presupuesto = PresupuestoEjecucion(
+        60.0,
+        reloj=lambda: ahora,
+    )
+
+    def resolver(*args, **kwargs) -> EstadoProducto:
+        """Simula el agotamiento del presupuesto durante HITL."""
+        nonlocal ahora
+
+        ahora = 61.0
+
+        return resultado_agente
+
+    decision = Mock(side_effect=resolver)
+
+    monkeypatch.setattr(servicio, "aprobar_plan", decision)
+
+    if antes:
+        ahora = 61.0
+
+    with pytest.raises(ApiError) as error:
+        resolver_hitl_worker(
+            resultado_agente,
+            UUID(resultado_agente["thread_id"]),
+            aprobado=True,
+            approval_id=resultado_agente["approval_id"],
+            presupuesto=presupuesto,
+        )
+
+    assert error.value.code == ErrorCode.AGENT_TIMEOUT
+
+    if antes:
+        decision.assert_not_called()
+    else:
+        decision.assert_called_once()
+
+    assert presupuesto.invalidar() is (not antes)
+
+
+# =========================================================
+# EXTRACCIÓN DE TURNOS RESUELTOS
+# =========================================================
+
+
+@pytest.mark.parametrize("aprobado", [True, False])
+def test_extraer_turno_resuelto(
+    resultado_agente: EstadoProducto,
+    aprobado: bool,
+) -> None:
+    """Extrae la pregunta original y la respuesta definitiva."""
+    estado = resultado_agente
+
+    pregunta = "¿Dónde tiro una botella de plástico?"
+    propuesta = estado["respuesta"]
+
+    estado["pedido_original"] = pregunta
+    estado["pedido"] = "Clasificar botella de plástico."
+
+    estado["historial_turnos"] = registrar_turno(
+        estado,
+        aprobado=aprobado,
+    )
+
+    estado.update({
+        "pendiente_hitl": False,
+        "approval_id": None,
+        "plan_aprobado": aprobado,
+        "done": aprobado,
+    })
+
+    respuesta = propuesta
+
+    if not aprobado:
+        respuesta = "Plan rechazado. Puedes reformular tu consulta."
+
+        estado.update({
+            "plan": [],
+            "respuesta": respuesta,
+            "abstencion": True,
+            "estado_evidencia": "insuficiente",
+        })
+
+    resultado = validar_resultado_agente(
+        estado,
+        thread_id=UUID(estado["thread_id"]),
+        turnos_esperados=1,
+        aprobado_esperado=aprobado,
+    )
+
+    turno = extraer_turno_resuelto(resultado, estado)
+
+    assert turno == (1, pregunta, respuesta)
+
+    if not aprobado:
+        assert estado["historial_turnos"][-1]["respuesta"] == propuesta
+        assert turno[2] != propuesta
+
+
+def test_extraer_turno_resuelto_respuesta_previa() -> None:
+    """No genera mensajes para respuestas anteriores al agente."""
+    resultado = filtrar_entrada("¿Cómo programo una API?")
+
+    assert isinstance(resultado, AskOut)
+
+    assert extraer_turno_resuelto(resultado, None) is None
+
+
+def test_extraer_turno_resuelto_pendiente(
+    resultado_agente: EstadoProducto,
+) -> None:
+    """No genera mensajes mientras HITL permanece pendiente."""
+    estado = resultado_agente
+
+    resultado = validar_resultado_agente(
+        estado,
+        thread_id=UUID(estado["thread_id"]),
+        turnos_esperados=1,
+        aprobado_esperado=None,
+    )
+
+    assert extraer_turno_resuelto(resultado, estado) is None
+
+
+@pytest.mark.parametrize(
+    "caso",
+    [
+        "sin_estado",
+        "sin_historial",
+        "decision_distinta",
+        "pregunta_distinta",
+        "respuesta_distinta",
+        "turno_distinto",
+    ],
+)
+def test_extraer_turno_resuelto_invalido(
+    resultado_agente: EstadoProducto,
+    caso: str,
+) -> None:
+    """Rechaza inconsistencias antes de escribir en PostgreSQL."""
+    estado = resultado_agente
+
+    estado["pedido_original"] = "¿Dónde reciclo una botella?"
+
+    estado["historial_turnos"] = registrar_turno(
+        estado,
+        aprobado=True,
+    )
+
+    estado.update({
+        "pendiente_hitl": False,
+        "approval_id": None,
+        "plan_aprobado": True,
+        "done": True,
+    })
+
+    resultado = validar_resultado_agente(
+        estado,
+        thread_id=UUID(estado["thread_id"]),
+        turnos_esperados=1,
+        aprobado_esperado=True,
+    )
+
+    if caso == "sin_estado":
+        estado = None
+
+    elif caso == "sin_historial":
+        estado["historial_turnos"] = []
+
+    elif caso == "decision_distinta":
+        estado["historial_turnos"][-1]["aprobado"] = False
+
+    elif caso == "pregunta_distinta":
+        estado["historial_turnos"][-1]["pedido"] = "Otra pregunta."
+
+    elif caso == "respuesta_distinta":
+        estado["historial_turnos"][-1]["respuesta"] = "Otra respuesta."
+
+    elif caso == "turno_distinto":
+        estado["turnos_consumidos"] = 2
+
+    with pytest.raises(ApiError) as error:
+        extraer_turno_resuelto(resultado, estado)
+
+    assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR

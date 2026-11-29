@@ -1,12 +1,14 @@
 """Pruebas del servicio de autenticación de usuarios."""
 
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import (
     IntegrityError,
@@ -15,12 +17,15 @@ from sqlalchemy.exc import (
     TimeoutError as SQLAlchemyTimeoutError,
 )
 from sqlmodel import Session
+from starlette.datastructures import State
 
 import api.auth_service as auth_service
 import api.security as security
 from api.config import ApiSettings
 from api.error_catalog import ErrorCode
 from api.errors import ApiError
+from api.main import app as aplicacion_real
+from api.rate_limit import crear_limitador
 from api.request_context import AuthContext
 from api.schemas import (
     ActiveStatusIn,
@@ -3747,3 +3752,671 @@ def test_concurrent_login_and_user_deactivation(
     assert user_result.is_active is False
     _assert_invalid_session(auth_store, registered_token)
     _assert_invalid_session(auth_store, login_result.session_token)
+
+
+# =========================================================
+# INTEGRACIÓN HTTP DE AUTENTICACIÓN
+# =========================================================
+
+
+@pytest.fixture
+def cliente_cuenta(
+    clean_db: Engine,
+    auth_store: SessionStore,
+    dummy_hash: str,
+) -> Iterator[TestClient]:
+    """Prepara las rutas reales con recursos aislados de pruebas."""
+    settings = ApiSettings(
+        BCRYPT_ROUNDS=TEST_ROUNDS,
+        LOGIN_EMAIL_LIMIT_PER_HOUR=5,
+    )
+
+    estado_original = aplicacion_real.state
+
+    aplicacion_real.state = State({
+        "settings": settings,
+        "engine": clean_db,
+        "session_store": auth_store,
+        "rate_limiter": crear_limitador(settings),
+        "dummy_password_hash": dummy_hash,
+    })
+
+    cliente = TestClient(aplicacion_real)
+
+    try:
+        yield cliente
+
+    finally:
+        try:
+            cliente.close()
+
+        finally:
+            aplicacion_real.state = estado_original
+
+
+@pytest.mark.integration
+def test_cuenta_http_ciclo_completo(
+    cliente_cuenta: TestClient,
+) -> None:
+    """Comprueba registro, login, perfil, logout y contraseña."""
+    credenciales = {
+        "email": EMAIL,
+        "password": PASSWORD,
+    }
+
+    registro = cliente_cuenta.post(
+        "/auth/register",
+        json=credenciales,
+    )
+
+    assert registro.status_code == 201
+
+    usuario = UserOut.model_validate_json(registro.content)
+
+    assert usuario.email == EMAIL
+    assert "password_hash" not in registro.json()
+
+    duplicado = cliente_cuenta.post(
+        "/auth/register",
+        json=credenciales,
+    )
+
+    assert duplicado.status_code == 409
+    assert duplicado.json()["code"] == "EMAIL_ALREADY_EXISTS"
+
+    sesiones = []
+
+    for _ in range(2):
+        entrada = cliente_cuenta.post(
+            "/auth/login",
+            json=credenciales,
+        )
+
+        assert entrada.status_code == 200
+        assert entrada.headers["Cache-Control"] == "no-store"
+
+        resultado = LoginOut.model_validate_json(entrada.content)
+
+        sesiones.append({
+            "Authorization": f"Bearer {resultado.session_token}",
+        })
+
+    perfil = cliente_cuenta.get(
+        "/auth/me",
+        headers=sesiones[0],
+    )
+
+    assert perfil.status_code == 200
+    assert perfil.json() == registro.json()
+
+    salida = cliente_cuenta.post(
+        "/auth/logout",
+        headers=sesiones[0],
+    )
+
+    assert salida.status_code == 204
+    assert salida.content == b""
+
+    revocada = cliente_cuenta.get(
+        "/auth/me",
+        headers=sesiones[0],
+    )
+
+    assert revocada.status_code == 401
+    assert revocada.json()["code"] == "INVALID_SESSION"
+
+    vigente = cliente_cuenta.get(
+        "/auth/me",
+        headers=sesiones[1],
+    )
+
+    assert vigente.status_code == 200
+
+    cambio = cliente_cuenta.patch(
+        "/auth/password",
+        headers=sesiones[1],
+        json={
+            "current_password": PASSWORD,
+            "new_password": NEW_PASSWORD,
+        },
+    )
+
+    assert cambio.status_code == 200
+
+    invalidada = cliente_cuenta.get(
+        "/auth/me",
+        headers=sesiones[1],
+    )
+
+    assert invalidada.status_code == 401
+
+    anterior = cliente_cuenta.post(
+        "/auth/login",
+        json=credenciales,
+    )
+
+    assert anterior.status_code == 401
+    assert anterior.json()["code"] == "INVALID_CREDENTIALS"
+
+    nueva = cliente_cuenta.post(
+        "/auth/login",
+        json={
+            "email": EMAIL,
+            "password": NEW_PASSWORD,
+        },
+    )
+
+    assert nueva.status_code == 200
+
+
+@pytest.mark.integration
+def test_cuenta_http_limite_login(
+    cliente_cuenta: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Limita los intentos antes de ejecutar el servicio de login."""
+    autenticacion = Mock(
+        side_effect=ApiError(ErrorCode.INVALID_CREDENTIALS),
+    )
+
+    monkeypatch.setattr(
+        "api.main.login_user",
+        autenticacion,
+    )
+
+    for _ in range(5):
+        respuesta = cliente_cuenta.post(
+            "/auth/login",
+            json={
+                "email": EMAIL,
+                "password": PASSWORD,
+            },
+        )
+
+        assert respuesta.status_code == 401
+
+    respuesta = cliente_cuenta.post(
+        "/auth/login",
+        json={
+            "email": EMAIL,
+            "password": PASSWORD,
+        },
+    )
+
+    assert respuesta.status_code == 429
+    assert respuesta.json()["code"] == "RATE_LIMIT_EXCEEDED"
+    assert int(respuesta.headers["Retry-After"]) > 0
+
+    assert autenticacion.call_count == 5
+
+
+# =========================================================
+# INTEGRACIÓN HTTP DE API KEYS
+# =========================================================
+
+
+@pytest.mark.integration
+def test_api_keys_http_emision_anonima(
+    cliente_cuenta: TestClient,
+    clean_db: Engine,
+) -> None:
+    """Comprueba la emisión anónima y sus límites temporales."""
+    identificadores = set()
+    secretos = set()
+
+    for _ in range(3):
+        respuesta = cliente_cuenta.post("/api-keys/free")
+
+        assert respuesta.status_code == 201
+        assert respuesta.headers["Cache-Control"] == "no-store"
+
+        clave = ApiKeyCreatedOut.model_validate_json(
+            respuesta.content,
+        )
+
+        assert clave.role == ApiKeyRole.FREE
+        assert clave.user_id is None
+        assert clave.is_active is True
+
+        identificadores.add(clave.id)
+        secretos.add(clave.api_key)
+
+        with Session(clean_db) as session:
+            almacenada = db.get_api_key_by_id(
+                session,
+                clave.id,
+            )
+
+            assert almacenada.key_hash == hash_secret(
+                clave.api_key,
+            )
+
+    assert len(identificadores) == 3
+    assert len(secretos) == 3
+
+    respuesta = cliente_cuenta.post("/api-keys/free")
+
+    assert respuesta.status_code == 429
+    assert respuesta.json()["code"] == "RATE_LIMIT_EXCEEDED"
+    assert int(respuesta.headers["Retry-After"]) > 0
+
+    with Session(clean_db) as session:
+        assert len(db.list_api_keys(session)) == 3
+
+
+@pytest.mark.integration
+def test_api_keys_http_registradas(
+    cliente_cuenta: TestClient,
+    registered_user: UserOut,
+    registered_token: str,
+) -> None:
+    """Comprueba la propiedad y visibilidad de las claves."""
+    headers = {
+        "Authorization": f"Bearer {registered_token}",
+    }
+
+    respuesta = cliente_cuenta.post(
+        "/api-keys",
+        headers=headers,
+        json={"role": "free"},
+    )
+
+    assert respuesta.status_code == 201
+    assert respuesta.headers["Cache-Control"] == "no-store"
+
+    clave = ApiKeyCreatedOut.model_validate_json(
+        respuesta.content,
+    )
+
+    assert clave.user_id == registered_user.id
+    assert clave.role == ApiKeyRole.FREE
+
+    listado = cliente_cuenta.get(
+        "/api-keys",
+        headers=headers,
+    )
+
+    assert listado.status_code == 200
+    assert len(listado.json()) == 1
+
+    datos = listado.json()[0]
+
+    assert datos["id"] == str(clave.id)
+    assert "api_key" not in datos
+    assert "key_hash" not in datos
+
+    detalle = cliente_cuenta.get(
+        f"/api-keys/{clave.id}",
+        headers=headers,
+    )
+
+    assert detalle.status_code == 200
+    assert detalle.json() == datos
+
+    duplicada = cliente_cuenta.post(
+        "/api-keys",
+        headers=headers,
+        json={"role": "free"},
+    )
+
+    assert duplicada.status_code == 409
+    assert duplicada.json()["code"] == "API_KEY_LIMIT_REACHED"
+
+    no_autorizada = cliente_cuenta.post(
+        "/api-keys",
+        headers=headers,
+        json={"role": "user"},
+    )
+
+    assert no_autorizada.status_code == 403
+    assert no_autorizada.json()["code"] == (
+        "USER_TIER_NOT_AUTHORIZED"
+    )
+
+
+@pytest.mark.integration
+def test_api_keys_http_user_autorizada(
+    cliente_cuenta: TestClient,
+    registered_user: UserOut,
+    registered_token: str,
+) -> None:
+    """Permite emitir claves User a cuentas autorizadas."""
+    aplicacion_real.state.settings = ApiSettings(
+        BCRYPT_ROUNDS=TEST_ROUNDS,
+        USER_TIER_ALLOWED_USER_IDS=frozenset({
+            registered_user.id,
+        }),
+    )
+
+    headers = {
+        "Authorization": f"Bearer {registered_token}",
+    }
+
+    respuesta = cliente_cuenta.post(
+        "/api-keys",
+        headers=headers,
+        json={"role": "user"},
+    )
+
+    assert respuesta.status_code == 201
+
+    clave = ApiKeyCreatedOut.model_validate_json(
+        respuesta.content,
+    )
+
+    assert clave.role == ApiKeyRole.USER
+    assert clave.user_id == registered_user.id
+
+    administrativa = cliente_cuenta.post(
+        "/api-keys",
+        headers=headers,
+        json={"role": "admin"},
+    )
+
+    assert administrativa.status_code == 422
+    assert administrativa.json()["code"] == "VALIDATION_ERROR"
+
+
+# =========================================================
+# INTEGRACIÓN HTTP ADMINISTRATIVA
+# =========================================================
+
+
+@pytest.fixture
+def headers_admin_http(
+    cliente_cuenta: TestClient,
+    admin_settings: ApiSettings,
+    admin_context: AuthContext,
+) -> dict[str, str]:
+    """Configura una identidad administrativa real de pruebas."""
+    aplicacion_real.state.settings = admin_settings
+
+    assert admin_settings.API_KEY is not None
+
+    return {
+        "X-API-Key": admin_settings.API_KEY.get_secret_value(),
+    }
+
+
+@pytest.mark.integration
+def test_admin_http_usuarios(
+    cliente_cuenta: TestClient,
+    headers_admin_http: dict[str, str],
+    registered_user: UserOut,
+    registered_token: str,
+) -> None:
+    """Comprueba las operaciones administrativas sobre usuarios."""
+    headers = headers_admin_http
+
+    ruta = f"/admin/users/{registered_user.id}"
+
+    listado = cliente_cuenta.get(
+        "/admin/users",
+        headers=headers,
+    )
+
+    assert listado.status_code == 200
+
+    assert str(registered_user.id) in {
+        usuario["id"]
+        for usuario in listado.json()
+    }
+
+    detalle = cliente_cuenta.get(ruta, headers=headers)
+
+    assert detalle.status_code == 200
+    assert detalle.json()["email"] == registered_user.email
+    assert "password_hash" not in detalle.json()
+
+    desactivacion = cliente_cuenta.patch(
+        ruta,
+        headers=headers,
+        json={"is_active": False},
+    )
+
+    assert desactivacion.status_code == 200
+    assert desactivacion.json()["is_active"] is False
+
+    perfil = cliente_cuenta.get(
+        "/auth/me",
+        headers={
+            "Authorization": f"Bearer {registered_token}",
+        },
+    )
+
+    assert perfil.status_code == 401
+    assert perfil.json()["code"] == "INVALID_SESSION"
+
+    reactivacion = cliente_cuenta.patch(
+        ruta,
+        headers=headers,
+        json={"is_active": True},
+    )
+
+    assert reactivacion.status_code == 200
+    assert reactivacion.json()["is_active"] is True
+
+    eliminacion = cliente_cuenta.delete(
+        ruta,
+        headers=headers,
+    )
+
+    assert eliminacion.status_code == 204
+    assert eliminacion.content == b""
+
+    eliminado = cliente_cuenta.get(ruta, headers=headers)
+
+    assert eliminado.status_code == 200
+    assert eliminado.json()["is_active"] is False
+    assert eliminado.json()["deleted_at"] is not None
+
+    reactivacion = cliente_cuenta.patch(
+        ruta,
+        headers=headers,
+        json={"is_active": True},
+    )
+
+    assert reactivacion.status_code == 409
+    assert reactivacion.json()["code"] == "USER_DELETED"
+
+
+@pytest.mark.integration
+def test_admin_http_api_keys(
+    cliente_cuenta: TestClient,
+    headers_admin_http: dict[str, str],
+    registered_user: UserOut,
+) -> None:
+    """Comprueba el ciclo administrativo de una credencial."""
+    headers = headers_admin_http
+
+    emision = cliente_cuenta.post(
+        "/admin/api-keys",
+        headers=headers,
+        json={
+            "role": "user",
+            "user_id": str(registered_user.id),
+        },
+    )
+
+    assert emision.status_code == 201
+    assert emision.headers["Cache-Control"] == "no-store"
+
+    clave = ApiKeyCreatedOut.model_validate_json(
+        emision.content,
+    )
+
+    assert clave.role == ApiKeyRole.USER
+    assert clave.user_id == registered_user.id
+
+    ruta = f"/admin/api-keys/{clave.id}"
+
+    listado = cliente_cuenta.get(
+        "/admin/api-keys",
+        headers=headers,
+    )
+
+    assert listado.status_code == 200
+
+    assert str(clave.id) in {
+        credencial["id"]
+        for credencial in listado.json()
+    }
+
+    detalle = cliente_cuenta.get(ruta, headers=headers)
+
+    assert detalle.status_code == 200
+    assert "api_key" not in detalle.json()
+    assert "key_hash" not in detalle.json()
+
+    desactivacion = cliente_cuenta.patch(
+        ruta,
+        headers=headers,
+        json={"is_active": False},
+    )
+
+    assert desactivacion.status_code == 200
+    assert desactivacion.json()["is_active"] is False
+
+    reactivacion = cliente_cuenta.patch(
+        ruta,
+        headers=headers,
+        json={"is_active": True},
+    )
+
+    assert reactivacion.status_code == 200
+    assert reactivacion.json()["is_active"] is True
+
+    eliminacion = cliente_cuenta.delete(
+        ruta,
+        headers=headers,
+    )
+
+    assert eliminacion.status_code == 204
+    assert eliminacion.content == b""
+
+    eliminada = cliente_cuenta.get(ruta, headers=headers)
+
+    assert eliminada.status_code == 200
+    assert eliminada.json()["is_active"] is False
+    assert eliminada.json()["deleted_at"] is not None
+
+    reactivacion = cliente_cuenta.patch(
+        ruta,
+        headers=headers,
+        json={"is_active": True},
+    )
+
+    assert reactivacion.status_code == 409
+    assert reactivacion.json()["code"] == "API_KEY_DELETED"
+
+
+@pytest.mark.integration
+def test_admin_http_proteccion_bootstrap(
+    cliente_cuenta: TestClient,
+    headers_admin_http: dict[str, str],
+    admin_context: AuthContext,
+) -> None:
+    """Protege los recursos utilizados para el aprovisionamiento."""
+    rutas = (
+        f"/admin/users/{admin_context.user_id}",
+        f"/admin/api-keys/{admin_context.api_key_id}",
+    )
+
+    for ruta in rutas:
+        desactivacion = cliente_cuenta.patch(
+            ruta,
+            headers=headers_admin_http,
+            json={"is_active": False},
+        )
+
+        assert desactivacion.status_code == 403
+        assert desactivacion.json()["code"] == (
+            "INSUFFICIENT_PERMISSIONS"
+        )
+
+        eliminacion = cliente_cuenta.delete(
+            ruta,
+            headers=headers_admin_http,
+        )
+
+        assert eliminacion.status_code == 403
+        assert eliminacion.json()["code"] == (
+            "INSUFFICIENT_PERMISSIONS"
+        )
+
+
+@pytest.mark.integration
+def test_admin_http_limite_emision(
+    cliente_cuenta: TestClient,
+    headers_admin_http: dict[str, str],
+    registered_user: UserOut,
+    registered_token: str,
+) -> None:
+    """Comparte los límites de emisión ordinaria y administrativa."""
+    ordinaria = cliente_cuenta.post(
+        "/api-keys",
+        headers={
+            "Authorization": f"Bearer {registered_token}",
+        },
+        json={"role": "free"},
+    )
+
+    assert ordinaria.status_code == 201
+
+    solicitud = {
+        "role": "user",
+        "user_id": str(registered_user.id),
+    }
+
+    for _ in range(2):
+        emision = cliente_cuenta.post(
+            "/admin/api-keys",
+            headers=headers_admin_http,
+            json=solicitud,
+        )
+
+        assert emision.status_code == 201
+
+    agotada = cliente_cuenta.post(
+        "/admin/api-keys",
+        headers=headers_admin_http,
+        json=solicitud,
+    )
+
+    assert agotada.status_code == 429
+    assert agotada.json()["code"] == "RATE_LIMIT_EXCEEDED"
+    assert int(agotada.headers["Retry-After"]) > 0
+
+
+@pytest.mark.integration
+def test_admin_http_acceso_no_autorizado(
+    cliente_cuenta: TestClient,
+    clean_db: Engine,
+    registered_token: str,
+) -> None:
+    """Impide administrar recursos con credenciales ordinarias."""
+    clave = auth_service.issue_anonymous_api_key(clean_db)
+
+    modalidades = (
+        (
+            {},
+            ErrorCode.API_KEY_REQUIRED,
+        ),
+        (
+            {"X-API-Key": clave.api_key},
+            ErrorCode.INSUFFICIENT_PERMISSIONS,
+        ),
+        (
+            {"Authorization": f"Bearer {registered_token}"},
+            ErrorCode.INSUFFICIENT_PERMISSIONS,
+        ),
+    )
+
+    for headers, codigo in modalidades:
+        respuesta = cliente_cuenta.get(
+            "/admin/users",
+            headers=headers,
+        )
+
+        assert respuesta.status_code in (401, 403)
+        assert respuesta.json()["code"] == codigo.value

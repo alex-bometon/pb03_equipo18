@@ -20,21 +20,25 @@ from langchain_core.messages import AIMessage
 from sqlalchemy.engine import Engine
 from sqlmodel import Session
 from fastapi import UploadFile
+from fastapi.testclient import TestClient
 
 from PIL import Image
 
 from api.config import ApiSettings
 from api.rate_limit import crear_limitador, reservar_cuota_comercial
 from api.dependencies import (
+    coordinar_consulta_textual,
+    coordinar_decision_hitl,
     preparar_consulta,
     preparar_consulta_multimodal,
     reservar_hilo_autorizado,
 )
 from api.error_catalog import ErrorCode
 from api.errors import ApiError
+from api.main import app
 from api.request_context import AuthContext
-from api.schemas import AskOut, AskIn
-from api.security import generate_secret, hash_secret, hash_password
+from api.schemas import ApproveIn, AskIn, AskOut
+from api.security import generate_secret, hash_secret, hash_password, SessionStore
 from api.service import (
     ControlAdmision,
     EjecutorAsistente,
@@ -1860,3 +1864,450 @@ def test_integracion_consulta_admitida(
     with admision.reservar_hilo(thread_id):
         with admision.reservar_capacidad():
             pass
+
+
+# =========================================================
+# INTEGRACIÓN DE LA APROBACIÓN AUTOMÁTICA
+# =========================================================
+
+
+@pytest.mark.integration
+def test_integracion_aprobacion_automatica(
+    aislado: pytest.MonkeyPatch,
+    clean_db: Engine,
+    contexto_consulta: AuthContext,
+) -> None:
+    """Ejecuta y aprueba un turno mediante una única admisión."""
+    herramienta = Mock(side_effect=_ejecutor_simulado)
+
+    aislado.setattr(
+        "src.agent_tool_loop.ejecutar_tool_estructurado",
+        herramienta,
+    )
+
+    settings = ApiSettings(
+        ASK_TIMEOUT_SECONDS=5.0,
+        USER_RATE_LIMIT_PER_MINUTE=1,
+    )
+
+    admision = ControlAdmision(settings.AGENT_MAX_WORKERS)
+
+    limitador = crear_limitador(
+        settings,
+        reloj=lambda: 0.0,
+    )
+
+    ejecutor = EjecutorAsistente(
+        settings,
+        admision,
+        limitador,
+    )
+
+    solicitud = AskIn(
+        pregunta="¿Dónde tiro una botella de plástico?",
+        auto_aprobar=True,
+    )
+
+    try:
+        with ExitStack() as recursos:
+            resultado, estado = coordinar_consulta_textual(
+                clean_db,
+                contexto_consulta,
+                solicitud,
+                admision,
+                ejecutor,
+                recursos,
+            )
+
+            assert isinstance(resultado, AskOut)
+            assert resultado.thread_id is not None
+            assert resultado.done is True
+            assert resultado.plan_aprobado is True
+            assert resultado.pendiente_hitl is False
+            assert resultado.approval_id is None
+            assert resultado.turnos_consumidos == 1
+
+            assert estado is not None
+            assert estado["historial_turnos"][-1]["aprobado"] is True
+
+            thread_id = UUID(resultado.thread_id)
+
+            checkpoint = obtener_estado_hilo(str(thread_id))
+
+            assert checkpoint == estado
+
+            with pytest.raises(ApiError) as error:
+                with admision.reservar_hilo(thread_id):
+                    pytest.fail("El hilo debe permanecer reservado.")
+
+            assert error.value.code == ErrorCode.THREAD_BUSY
+
+    finally:
+        ejecutor.cerrar()
+
+    with Session(clean_db) as session:
+        conversacion = db.get_conversation_by_id(
+            session,
+            thread_id,
+        )
+
+        assert conversacion is not None
+        assert conversacion.api_key_id == contexto_consulta.api_key_id
+        assert db.list_messages(session, thread_id) == []
+
+    herramienta.assert_called_once()
+
+    with pytest.raises(ApiError) as error:
+        reservar_cuota_comercial(limitador, contexto_consulta)
+
+    assert error.value.code == ErrorCode.RATE_LIMIT_EXCEEDED
+
+    with admision.reservar_hilo(thread_id):
+        with admision.reservar_capacidad():
+            pass
+
+
+# =========================================================
+# INTEGRACIÓN DE DECISIONES HITL MANUALES
+# =========================================================
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("aprobado", [True, False])
+def test_integracion_decision_hitl_manual(
+    aislado: pytest.MonkeyPatch,
+    clean_db: Engine,
+    contexto_consulta: AuthContext,
+    aprobado: bool,
+) -> None:
+    """Resuelve HITL manual sin consumir otra cuota comercial."""
+    herramienta = Mock(side_effect=_ejecutor_simulado)
+
+    aislado.setattr(
+        "src.agent_tool_loop.ejecutar_tool_estructurado",
+        herramienta,
+    )
+
+    settings = ApiSettings(
+        ASK_TIMEOUT_SECONDS=5.0,
+        USER_RATE_LIMIT_PER_MINUTE=1,
+    )
+
+    admision = ControlAdmision(settings.AGENT_MAX_WORKERS)
+
+    limitador = crear_limitador(
+        settings,
+        reloj=lambda: 0.0,
+    )
+
+    ejecutor = EjecutorAsistente(
+        settings,
+        admision,
+        limitador,
+    )
+
+    solicitud = AskIn(
+        pregunta="¿Dónde tiro una botella de plástico?",
+        auto_aprobar=False,
+    )
+
+    try:
+        # Primera petición: generar la propuesta.
+        with ExitStack() as recursos:
+            propuesta, _ = coordinar_consulta_textual(
+                clean_db,
+                contexto_consulta,
+                solicitud,
+                admision,
+                ejecutor,
+                recursos,
+            )
+
+        assert propuesta.pendiente_hitl is True
+        assert propuesta.approval_id is not None
+        assert propuesta.thread_id is not None
+        assert propuesta.turnos_consumidos == 1
+
+        thread_id = UUID(propuesta.thread_id)
+
+        # La consulta ha agotado la cuota comercial.
+        with pytest.raises(ApiError) as error:
+            reservar_cuota_comercial(limitador, contexto_consulta)
+
+        assert error.value.code == ErrorCode.RATE_LIMIT_EXCEEDED
+
+        decision = ApproveIn(
+            thread_id=propuesta.thread_id,
+            approval_id=propuesta.approval_id,
+            aprobado=aprobado,
+        )
+
+        # Segunda petición: resolver la propuesta pendiente.
+        with ExitStack() as recursos:
+            resultado, estado = coordinar_decision_hitl(
+                clean_db,
+                contexto_consulta,
+                decision,
+                admision,
+                ejecutor,
+                recursos,
+            )
+
+            assert resultado.thread_id == propuesta.thread_id
+            assert resultado.plan_aprobado is aprobado
+            assert resultado.done is aprobado
+            assert resultado.pendiente_hitl is False
+            assert resultado.approval_id is None
+            assert resultado.turnos_consumidos == 1
+
+            assert estado["historial_turnos"][-1]["aprobado"] is aprobado
+
+            checkpoint = obtener_estado_hilo(str(thread_id))
+
+            assert checkpoint == estado
+
+            with pytest.raises(ApiError) as error:
+                with admision.reservar_hilo(thread_id):
+                    pytest.fail("El hilo debe permanecer reservado.")
+
+            assert error.value.code == ErrorCode.THREAD_BUSY
+
+        # No se puede resolver nuevamente la misma propuesta.
+        with ExitStack() as recursos:
+            with pytest.raises(ApiError) as error:
+                coordinar_decision_hitl(
+                    clean_db,
+                    contexto_consulta,
+                    decision,
+                    admision,
+                    ejecutor,
+                    recursos,
+                )
+
+            assert error.value.code == ErrorCode.NO_PENDING_APPROVAL
+
+    finally:
+        ejecutor.cerrar()
+
+    herramienta.assert_called_once()
+
+    with Session(clean_db) as session:
+        assert db.list_messages(session, thread_id) == []
+
+    with admision.reservar_hilo(thread_id):
+        with admision.reservar_capacidad():
+            pass
+
+
+# =========================================================
+# INTEGRACIÓN HTTP Y PERSISTENCIA DEFINITIVA
+# =========================================================
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "caso",
+    [
+        "automatico",
+        "manual_aprobado",
+        "manual_rechazado",
+        "filtrado",
+        "multimodal",
+    ],
+)
+def test_integracion_http_asistente(
+    aislado: pytest.MonkeyPatch,
+    clean_db: Engine,
+    contexto_consulta: AuthContext,
+    tmp_path: Path,
+    caso: str,
+) -> None:
+    """Integra HTTP, autorización, LangGraph y persistencia SQL."""
+    herramienta = Mock(side_effect=_ejecutor_simulado)
+
+    aislado.setattr(
+        "src.agent_tool_loop.ejecutar_tool_estructurado",
+        herramienta,
+    )
+
+    settings = ApiSettings(
+        ASK_TIMEOUT_SECONDS=5.0,
+        USER_RATE_LIMIT_PER_MINUTE=1,
+    )
+
+    store = SessionStore(ttl_seconds=3600)
+
+    admision = ControlAdmision(settings.AGENT_MAX_WORKERS)
+
+    limitador = crear_limitador(settings)
+
+    ejecutor = EjecutorAsistente(
+        settings,
+        admision,
+        limitador,
+    )
+
+    recursos_app = {
+        "settings": settings,
+        "engine": clean_db,
+        "session_store": store,
+        "rate_limiter": limitador,
+        "admision": admision,
+        "ejecutor": ejecutor,
+    }
+
+    for nombre, recurso in recursos_app.items():
+        aislado.setattr(
+            app.state,
+            nombre,
+            recurso,
+            raising=False,
+        )
+
+    token, _ = store.create(contexto_consulta.user_id)
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-API-Key-Id": str(contexto_consulta.api_key_id),
+    }
+
+    pregunta = (
+        "¿Cómo programo una API?"
+        if caso == "filtrado"
+        else "¿Dónde tiro una botella de plástico?"
+    )
+
+    manual = caso.startswith("manual_")
+
+    cliente = TestClient(app)
+
+    try:
+        if caso == "multimodal":
+            assets = tmp_path / "assets"
+            assets.mkdir()
+
+            aislado.setattr("api.images.ASSETS_DIR", assets)
+
+            aislado.setattr(
+                "src.tools.describir_imagen.ASSETS_DIR",
+                assets,
+            )
+
+            proveedor = Mock()
+
+            proveedor.models.generate_content.return_value.text = (
+                json.dumps({
+                    "estado": "allowed",
+                    "descripcion": "Una botella de plástico.",
+                })
+            )
+
+            aislado.setattr(
+                "src.tools.describir_imagen.crear_cliente_gemini",
+                Mock(return_value=proveedor),
+            )
+
+            pregunta = "Describe esta imagen."
+
+            with BytesIO() as archivo:
+                with Image.new("RGB", (20, 20)) as imagen:
+                    imagen.save(archivo, format="PNG")
+
+                respuesta = cliente.post(
+                    "/ask/image",
+                    headers=headers,
+                    data={
+                        "pregunta": pregunta,
+                        "auto_aprobar": "true",
+                    },
+                    files={
+                        "imagen": (
+                            "residuo.png",
+                            archivo.getvalue(),
+                            "image/png",
+                        ),
+                    },
+                )
+
+        else:
+            respuesta = cliente.post(
+                "/ask",
+                headers=headers,
+                json={
+                    "pregunta": pregunta,
+                    "auto_aprobar": not manual,
+                },
+            )
+
+        assert respuesta.status_code == 200, respuesta.text
+
+        resultado = AskOut.model_validate(respuesta.json())
+
+        assert respuesta.headers.get("X-Request-ID")
+
+        if caso == "filtrado":
+            assert resultado.thread_id is None
+            assert resultado.turnos_consumidos == 0
+
+            herramienta.assert_not_called()
+
+            with Session(clean_db) as session:
+                assert db.list_api_key_conversations(
+                    session,
+                    contexto_consulta.api_key_id,
+                ) == []
+
+            return
+
+        assert resultado.thread_id is not None
+
+        thread_id = UUID(resultado.thread_id)
+
+        if manual:
+            assert resultado.pendiente_hitl is True
+
+            with Session(clean_db) as session:
+                assert db.list_messages(session, thread_id) == []
+
+            respuesta = cliente.post(
+                "/approve",
+                headers=headers,
+                json={
+                    "thread_id": resultado.thread_id,
+                    "approval_id": resultado.approval_id,
+                    "aprobado": caso == "manual_aprobado",
+                },
+            )
+
+            assert respuesta.status_code == 200, respuesta.text
+
+            resultado = AskOut.model_validate(respuesta.json())
+
+        aprobado = caso != "manual_rechazado"
+
+        assert resultado.done is aprobado
+        assert resultado.plan_aprobado is aprobado
+        assert resultado.pendiente_hitl is False
+        assert resultado.approval_id is None
+        assert resultado.turnos_consumidos == 1
+
+        with Session(clean_db) as session:
+            mensajes = db.list_messages(session, thread_id)
+
+            assert len(mensajes) == 2
+
+            assert mensajes[0].role.value == "user"
+            assert mensajes[0].content == pregunta
+            assert mensajes[0].turn_number == 1
+
+            assert mensajes[1].role.value == "assistant"
+            assert mensajes[1].content == resultado.respuesta
+            assert mensajes[1].turn_number == 1
+
+        with admision.reservar_hilo(thread_id):
+            with admision.reservar_capacidad():
+                pass
+
+    finally:
+        cliente.close()
+        ejecutor.cerrar()

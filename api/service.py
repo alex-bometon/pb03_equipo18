@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
 from api.auth_service import translate_db_error
-from api.schemas import AskOut, UbicacionIn
+from api.schemas import AskIn, AskOut, UbicacionIn
 from api.error_catalog import ErrorCode
 from api.errors import ApiError
 from api.images import imagen_temporal
@@ -41,7 +41,14 @@ from src.rag_intents import (
     es_horario_movil_sin_ubicacion,
     requiere_antecedente,
 )
+from src.agent import (
+    aprobar_plan,
+    nuevo_thread_id,
+    obtener_estado_hilo,
+    procesar_turno,
+)
 from src.observability import registrar_evento
+from src.input_validation import validar_pregunta
 from api.config import ApiSettings
 from api.mappers import to_ask_out
 from api.rate_limit import (
@@ -572,6 +579,67 @@ def validar_resultado_agente(
     return resultado
 
 
+def extraer_turno_resuelto(
+    resultado: AskOut,
+    estado: EstadoProducto | None,
+) -> tuple[int, str, str] | None:
+    """Extrae los mensajes correspondientes a un turno resuelto."""
+    try:
+        if estado is None:
+            if (
+                resultado.pendiente_hitl
+                or resultado.plan_aprobado is not None
+            ):
+                raise ValueError("Resultado sin estado operativo.")
+
+            return None
+
+        if to_ask_out(estado) != resultado:
+            raise ValueError("Resultado y estado inconsistentes.")
+
+        if resultado.pendiente_hitl:
+            return None
+
+        historial = estado["historial_turnos"]
+
+        if not isinstance(historial, list) or not historial:
+            raise ValueError("Historial de turnos inválido.")
+
+        registro = historial[-1]
+
+        if registro["aprobado"] is not resultado.plan_aprobado:
+            raise ValueError("Decisión HITL inconsistente.")
+
+        pregunta = validar_pregunta(registro["pedido"])
+
+        if pregunta != estado["pedido_original"]:
+            raise ValueError("Pregunta original inconsistente.")
+
+        respuesta = estado["respuesta"]
+
+        if resultado.plan_aprobado is True:
+            if registro["respuesta"] != respuesta:
+                raise ValueError("Respuesta aprobada inconsistente.")
+
+        return (
+            resultado.turnos_consumidos,
+            pregunta,
+            respuesta,
+        )
+
+    except (RuntimeError, ValueError, TypeError, KeyError):
+        registrar_evento(
+            "resolved_turn_invalid",
+            nivel=logging.ERROR,
+            thread_id=resultado.thread_id,
+            error_code=ErrorCode.INTERNAL_SERVER_ERROR.value,
+        )
+
+        raise ApiError(
+            ErrorCode.INTERNAL_SERVER_ERROR,
+        ) from None
+
+
 def recuperar_estado_operativo(
     thread_id: UUID,
     admision: ControlAdmision,
@@ -721,6 +789,54 @@ def preparar_estado_ejecucion(
     return crear_estado_producto(thread_id=str(thread_id))
 
 
+def resolver_hitl_worker(
+    estado: EstadoProducto,
+    thread_id: UUID,
+    *,
+    aprobado: bool,
+    approval_id: str,
+    presupuesto: PresupuestoEjecucion,
+    auto_aprobar: bool = False,
+) -> tuple[AskOut, EstadoProducto]:
+    """Resuelve una propuesta HITL dentro del presupuesto vigente."""
+    validar_decision_hitl(estado, approval_id)
+
+    turnos_esperados = estado["turnos_consumidos"]
+
+    presupuesto.comprobar_vigencia(modifica_checkpoint=True)
+
+    estado_resultante = aprobar_plan(
+        str(thread_id),
+        aprobado,
+        approval_id=approval_id,
+    )
+
+    presupuesto.comprobar_vigencia()
+
+    resultado = validar_resultado_agente(
+        estado_resultante,
+        thread_id=thread_id,
+        turnos_esperados=turnos_esperados,
+        aprobado_esperado=aprobado,
+    )
+
+    if auto_aprobar:
+        approval_id = resultado.approval_id
+
+        if approval_id is None:
+            raise ApiError(ErrorCode.INTERNAL_SERVER_ERROR)
+
+        return resolver_hitl_worker(
+            estado_resultante,
+            thread_id,
+            aprobado=True,
+            approval_id=approval_id,
+            presupuesto=presupuesto,
+        )
+
+    return resultado, estado_resultante
+
+
 def ejecutar_turno_worker(
     engine: Engine,
     contexto: AuthContext,
@@ -732,7 +848,9 @@ def ejecutar_turno_worker(
     ubicacion: UbicacionIn | None = None,
     max_steps: int | None = None,
     imagen_adaptada: tuple[bytes, str] | None = None,
+    auto_aprobar: bool = False,
 ) -> tuple[AskOut, EstadoProducto | None]:
+    """Ejecuta un turno admitido y resuelve HITL cuando procede."""
     """Ejecuta un turno admitido hasta alcanzar una propuesta HITL."""
     identificacion = identificar_imagen_admitida(
         imagen_adaptada,
@@ -782,4 +900,58 @@ def ejecutar_turno_worker(
         aprobado_esperado=None,
     )
 
+    if auto_aprobar:
+        approval_id = resultado.approval_id
+
+        if approval_id is None:
+            raise ApiError(ErrorCode.INTERNAL_SERVER_ERROR)
+
+        return resolver_hitl_worker(
+            estado_resultante,
+            thread_id,
+            aprobado=True,
+            approval_id=approval_id,
+            presupuesto=presupuesto,
+        )
+
     return resultado, estado_resultante
+
+
+def ejecutar_consulta_preparada(
+    engine: Engine,
+    contexto: AuthContext,
+    solicitud: AskIn,
+    pregunta: str,
+    recursos: ExitStack,
+    *,
+    estado: EstadoProducto | None,
+    respuesta: AskOut | None,
+    admision: ControlAdmision,
+    ejecutor: EjecutorAsistente,
+    imagen_adaptada: tuple[bytes, str] | None = None,
+) -> tuple[AskOut, EstadoProducto | None]:
+    """Resuelve una consulta preparada o admite su ejecución."""
+    if respuesta is not None:
+        return respuesta, None
+
+    _, resultado = ejecutar_consulta_admitida(
+        lambda hilo, presupuesto: ejecutar_turno_worker(
+            engine,
+            contexto,
+            hilo,
+            pregunta,
+            estado=estado,
+            auto_aprobar=solicitud.auto_aprobar,
+            presupuesto=presupuesto,
+            ubicacion=solicitud.ubicacion,
+            max_steps=solicitud.max_steps,
+            imagen_adaptada=imagen_adaptada,
+        ),
+        recursos,
+        estado=estado,
+        contexto=contexto,
+        admision=admision,
+        ejecutor=ejecutor,
+    )
+
+    return resultado

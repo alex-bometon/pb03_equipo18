@@ -5,9 +5,9 @@ from collections.abc import Callable, Iterator
 from typing import Annotated
 from uuid import UUID
 from ipaddress import ip_address
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 
-from fastapi import Depends, Header, Request, Security
+from fastapi import Depends, Header, Request, Security, UploadFile
 from fastapi.security import (
     APIKeyHeader,
     HTTPAuthorizationCredentials,
@@ -18,15 +18,17 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 from fastapi import Depends, Header, Request, Security, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from api.images import recibir_imagen
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
+from starlette.datastructures import FormData
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from api.images import recibir_imagen
+import api.dependencies as depencencies
 from api.exception_handlers import resolve_question_error_code
-from api.schemas import AskIn, AskOut
+from api.schemas import ApproveIn, AskIn, AskOut
 from src.input_validation import PreguntaInvalidaError
-from api.auth_service import (
-    require_active_user,
-    translate_db_error,
-)
+from api.auth_service import require_active_user, translate_db_error
 from api.config import ApiSettings
 from api.error_catalog import ErrorCode
 from api.errors import ApiError
@@ -40,8 +42,12 @@ from api.security import SessionStore, hash_secret
 from api.service import (
     ControlAdmision,
     EjecutorAsistente,
+    ejecutar_consulta_preparada,
+    extraer_turno_resuelto,
     filtrar_entrada,
     recuperar_estado_operativo,
+    resolver_hitl_worker,
+    validar_decision_hitl,
     validar_nuevo_turno,
 )
 from api.rate_limit import SlidingWindowLog, limitar_http
@@ -107,6 +113,19 @@ def get_session_store(request: Request) -> SessionStore:
         raise ApiError(ErrorCode.SERVICE_NOT_CONFIGURED)
 
     return store
+
+def get_dummy_password_hash(request: Request) -> str:
+    """Recupera el hash auxiliar utilizado durante el login."""
+    password_hash = getattr(
+        request.app.state,
+        "dummy_password_hash",
+        None,
+    )
+
+    if not isinstance(password_hash, str) or not password_hash:
+        raise ApiError(ErrorCode.SERVICE_NOT_CONFIGURED)
+
+    return password_hash
 
 def get_rate_limiter(request: Request) -> SlidingWindowLog:
     """Recupera el limitador compartido del backend."""
@@ -401,6 +420,15 @@ def _resolve_authentication(
     else:
         raise ApiError(missing_code)
 
+
+    request.state.api_key_id = contexto.api_key_id
+
+    request.state.role = (
+        contexto.role.value
+        if contexto.role is not None
+        else None
+    )
+
     limitar_http(get_rate_limiter(request), contexto)
 
     return contexto
@@ -462,6 +490,18 @@ def get_current_user(
         raise ApiError(ErrorCode.INSUFFICIENT_PERMISSIONS)
 
     return context
+
+def get_session_token(
+    request: Request,
+    context: Annotated[AuthContext, Depends(get_current_user)],
+) -> str:
+    """Recupera el token original de una sesión autenticada."""
+    authorization = _read_header(request, AUTHORIZATION_HEADER)
+
+    if authorization is None:
+        raise ApiError(ErrorCode.INVALID_SESSION)
+
+    return _parse_bearer(authorization)
 
 
 def get_current_api_key(
@@ -582,6 +622,99 @@ def require_thread_access(
 
     return _require_owned_thread(session, api_key_id, thread_id)
 
+@contextmanager
+def autorizacion_final(
+    session: Session,
+    request: Request,
+    contexto: AuthContext,
+    store: SessionStore,
+    *,
+    thread_id: UUID | None,
+) -> Iterator[None]:
+    """Revalida la autorización y protege la operación definitiva."""
+    _check_roles(
+        contexto,
+        ApiKeyRole.FREE,
+        ApiKeyRole.USER,
+        ApiKeyRole.ADMIN,
+    )
+
+    secreto, authorization, selected_key_id = _read_credentials(request)
+
+    token = (
+        _parse_bearer(authorization)
+        if authorization is not None
+        else None
+    )
+
+    usuario = None
+
+    if contexto.user_id is not None:
+        usuario = db.get_user_by_id(
+            session,
+            contexto.user_id,
+            for_update=True,
+        )
+
+    api_key = db.get_api_key_by_id(
+        session,
+        contexto.api_key_id,
+        for_update=True,
+    )
+
+    if token is not None:
+        if (
+            selected_key_id is None
+            or UUID(selected_key_id) != contexto.api_key_id
+        ):
+            raise ApiError(ErrorCode.INVALID_SESSION)
+
+        if (
+            api_key is None
+            or not _is_owned_ordinary_key(api_key, contexto.user_id)
+        ):
+            raise ApiError(ErrorCode.API_KEY_NOT_FOUND)
+
+    elif (
+        secreto is None
+        or api_key is None
+        or api_key.key_hash != hash_secret(secreto)
+    ):
+        raise ApiError(ErrorCode.INVALID_API_KEY)
+
+    if (
+        api_key.user_id != contexto.user_id
+        or api_key.role != contexto.role
+    ):
+        raise ApiError(ErrorCode.INSUFFICIENT_PERMISSIONS)
+
+    if not api_key.is_active or api_key.deleted_at is not None:
+        raise ApiError(ErrorCode.API_KEY_INACTIVE)
+
+    if contexto.user_id is not None:
+        if usuario is None:
+            raise ApiError(
+                ErrorCode.INVALID_SESSION
+                if token is not None
+                else ErrorCode.INTERNAL_SERVER_ERROR
+            )
+
+        require_active_user(usuario)
+
+    if thread_id is not None:
+        require_thread_access(session, contexto, thread_id)
+
+    bloqueo = store.locked() if token is not None else nullcontext()
+
+    with bloqueo:
+        if token is not None:
+            registro = store.get(token)
+
+            if registro.user_id != contexto.user_id:
+                raise ApiError(ErrorCode.INVALID_SESSION)
+
+        yield
+
 
 def reservar_hilo_autorizado(
     engine: Engine,
@@ -601,6 +734,102 @@ def reservar_hilo_autorizado(
     recursos.enter_context(admision.reservar_hilo(thread_id))
 
     return recuperar_estado_operativo(thread_id, admision)
+
+
+def convertir_consulta_multimodal(
+    formulario: FormData,
+) -> tuple[AskIn, StarletteUploadFile]:
+    """Convierte un formulario al contrato compartido de consulta."""
+    campos_permitidos = {
+        "imagen",
+        "pregunta",
+        "thread_id",
+        "auto_aprobar",
+        "latitud",
+        "longitud",
+        "max_steps",
+    }
+
+    campos = dict(formulario)
+
+    if set(campos) - campos_permitidos:
+        raise ApiError(ErrorCode.VALIDATION_ERROR)
+
+    if any(len(formulario.getlist(campo)) != 1 for campo in campos):
+        raise ApiError(ErrorCode.VALIDATION_ERROR)
+
+    imagen = campos.pop("imagen", None)
+
+    if not isinstance(imagen, StarletteUploadFile):
+        raise ApiError(ErrorCode.VALIDATION_ERROR)
+
+    if any(not isinstance(valor, str) for valor in campos.values()):
+        raise ApiError(ErrorCode.VALIDATION_ERROR)
+
+    datos = {}
+
+    for campo in ("pregunta", "thread_id"):
+        if campo in campos:
+            datos[campo] = campos[campo]
+
+    if "auto_aprobar" in campos:
+        valor = campos["auto_aprobar"].lower()
+
+        if valor not in {"true", "false"}:
+            raise ApiError(ErrorCode.VALIDATION_ERROR)
+
+        datos["auto_aprobar"] = valor == "true"
+
+    if "max_steps" in campos:
+        valor = campos["max_steps"]
+
+        if re.fullmatch(r"[0-9]+", valor) is None:
+            raise ApiError(ErrorCode.INVALID_MAX_STEPS)
+
+        try:
+            datos["max_steps"] = int(valor)
+
+        except ValueError:
+            raise ApiError(ErrorCode.INVALID_MAX_STEPS) from None
+
+    hay_latitud = "latitud" in campos
+    hay_longitud = "longitud" in campos
+
+    if hay_latitud != hay_longitud:
+        raise ApiError(ErrorCode.INVALID_LOCATION)
+
+    if hay_latitud:
+        coordenadas = {}
+
+        for campo in ("latitud", "longitud"):
+            valor = campos[campo]
+
+            if re.fullmatch(
+                r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+                r"(?:[eE][+-]?[0-9]+)?",
+                valor,
+            ) is None:
+                raise ApiError(ErrorCode.INVALID_LOCATION)
+
+            coordenadas[campo] = float(valor)
+
+        datos["ubicacion"] = coordenadas
+
+    try:
+        solicitud = AskIn.model_validate(datos)
+
+    except ValidationError as exc:
+        errores = [
+            {
+                **error,
+                "loc": ("body", *error["loc"]),
+            }
+            for error in exc.errors()
+        ]
+
+        raise RequestValidationError(errores) from None
+
+    return solicitud, imagen
 
 
 def preparar_consulta(
@@ -684,6 +913,172 @@ async def preparar_consulta_multimodal(
     imagen_adaptada = await recibir_imagen(imagen, settings=settings)
 
     return pregunta, estado, None, imagen_adaptada
+
+
+def coordinar_consulta_textual(
+    engine: Engine,
+    contexto: AuthContext,
+    solicitud: AskIn,
+    admision: ControlAdmision,
+    ejecutor: EjecutorAsistente,
+    recursos: ExitStack,
+) -> tuple[AskOut, EstadoProducto | None]:
+    """Coordina la preparación y ejecución de una consulta textual."""
+    pregunta, estado, respuesta = preparar_consulta(
+        engine,
+        contexto,
+        solicitud,
+        admision,
+        recursos,
+    )
+
+    return ejecutar_consulta_preparada(
+        engine,
+        contexto,
+        solicitud,
+        pregunta,
+        recursos,
+        estado=estado,
+        respuesta=respuesta,
+        admision=admision,
+        ejecutor=ejecutor,
+    )
+
+
+async def coordinar_consulta_multimodal(
+    engine: Engine,
+    contexto: AuthContext,
+    solicitud: AskIn,
+    imagen: UploadFile,
+    settings: ApiSettings,
+    admision: ControlAdmision,
+    ejecutor: EjecutorAsistente,
+    recursos: ExitStack,
+) -> tuple[AskOut, EstadoProducto | None]:
+    """Coordina la preparación y ejecución de una consulta visual."""
+    pregunta, estado, respuesta, imagen_adaptada = (
+        await preparar_consulta_multimodal(
+            engine,
+            contexto,
+            solicitud,
+            imagen,
+            settings,
+            admision,
+            recursos,
+        )
+    )
+
+    return await run_in_threadpool(
+        ejecutar_consulta_preparada,
+        engine,
+        contexto,
+        solicitud,
+        pregunta,
+        recursos,
+        estado=estado,
+        respuesta=respuesta,
+        admision=admision,
+        ejecutor=ejecutor,
+        imagen_adaptada=imagen_adaptada,
+    )
+
+
+def coordinar_decision_hitl(
+    engine: Engine,
+    contexto: AuthContext,
+    solicitud: ApproveIn,
+    admision: ControlAdmision,
+    ejecutor: EjecutorAsistente,
+    recursos: ExitStack,
+) -> tuple[AskOut, EstadoProducto]:
+    """Coordina una decisión humana sobre una propuesta pendiente."""
+    thread_id = UUID(solicitud.thread_id)
+
+    estado = reservar_hilo_autorizado(
+        engine,
+        contexto,
+        thread_id,
+        admision,
+        recursos,
+    )
+
+    validar_decision_hitl(
+        estado,
+        solicitud.approval_id,
+    )
+
+    return ejecutor.ejecutar(
+        lambda presupuesto: resolver_hitl_worker(
+            estado,
+            thread_id,
+            aprobado=solicitud.aprobado,
+            approval_id=solicitud.approval_id,
+            presupuesto=presupuesto,
+        ),
+        recursos,
+        thread_id=thread_id,
+        contexto_cuota=None,
+    )
+
+
+def finalizar_resultado(
+    engine: Engine,
+    request: Request,
+    contexto: AuthContext,
+    store: SessionStore,
+    resultado: AskOut,
+    estado: EstadoProducto | None,
+    admision: ControlAdmision,
+) -> AskOut:
+    """Revalida la autorización y confirma el resultado definitivo."""
+    thread_id = (
+        UUID(resultado.thread_id)
+        if resultado.thread_id is not None
+        else None
+    )
+
+    try:
+        turno = extraer_turno_resuelto(resultado, estado)
+
+        with Session(engine) as session:
+            with autorizacion_final(
+                session,
+                request,
+                contexto,
+                store,
+                thread_id=thread_id,
+            ):
+                if turno is not None:
+                    numero, pregunta, respuesta = turno
+
+                    if db.turn_exists(session, thread_id, numero):
+                        raise ApiError(
+                            ErrorCode.INTERNAL_SERVER_ERROR,
+                        )
+
+                    db.save_turn(
+                        session,
+                        thread_id,
+                        numero,
+                        pregunta,
+                        respuesta,
+                    )
+
+                session.commit()
+
+    except SQLAlchemyError as exc:
+        if estado is not None and thread_id is not None:
+            admision.invalidar_hilo(thread_id)
+
+        raise translate_db_error(exc) from None
+
+    except Exception:
+        if estado is not None and thread_id is not None:
+            admision.invalidar_hilo(thread_id)
+
+        raise
+
+    return resultado
 
 
 def list_authorized_threads(

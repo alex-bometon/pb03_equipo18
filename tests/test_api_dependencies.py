@@ -2,6 +2,7 @@
 
 import asyncio
 from io import BytesIO
+import pytest
 
 from PIL import Image
 
@@ -13,28 +14,37 @@ from uuid import UUID, uuid4
 from contextlib import ExitStack
 
 import pytest
-from fastapi import Depends, FastAPI, UploadFile
+from fastapi import Depends, FastAPI, UploadFile, Request
 from fastapi.testclient import TestClient
 from httpx import Response
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlmodel import Session
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from starlette.datastructures import FormData
 
 from config import MAX_PREGUNTA_CARACTERES
-from src.state import crear_estado_producto
+from src.state import crear_estado_producto, registrar_turno
 import api.dependencies as dependencies
 import api.security as security
 from api.config import ApiSettings
 from api.error_catalog import ERROR_CATALOG, ErrorCode
 from api.errors import ApiError
 from api.exception_handlers import register_exception_handlers
+from api.main import app as aplicacion_real
 from api.mappers import (
     to_api_key_out,
     to_conversation_out,
     to_message_out,
+    to_ask_out,
 )
 from api.request_context import AuthContext
-from api.service import ControlAdmision
+import api.service as servicio
+from api.service import (
+    ControlAdmision,
+    EjecutorAsistente,
+    PresupuestoEjecucion,
+)
 from api.schemas import (
     ApiKeyOut,
     AskIn,
@@ -50,8 +60,8 @@ from api.security import (
 )
 from api.rate_limit import crear_limitador
 from src import db
-from src.enums import ApiKeyRole
-from src.models import ApiKey, User
+from src.enums import ApiKeyRole, MessageRole
+from src.models import ApiKey, Message, User
 
 
 @pytest.fixture
@@ -3426,3 +3436,1297 @@ def test_preparar_consulta_multimodal_rechazada(
         reserva.assert_not_called()
     else:
         reserva.assert_called_once()
+
+
+# =========================================================
+# CONTRATO MULTIPART DE CONSULTAS
+# =========================================================
+
+
+@pytest.fixture
+def cliente_formulario():
+    """Construye una ruta aislada para comprobar el contrato."""
+    application = FastAPI()
+
+    register_exception_handlers(application)
+
+    @application.post("/ask/image")
+    async def convertir(request: Request) -> AskIn:
+        async with request.form() as formulario:
+            solicitud, imagen = (
+                dependencies.convertir_consulta_multimodal(
+                    formulario,
+                )
+            )
+
+            assert imagen.filename == "residuo.png"
+
+            return solicitud
+
+    with TestClient(application) as cliente:
+        yield cliente
+
+
+def test_convertir_consulta_multimodal_valida(
+    cliente_formulario: TestClient,
+) -> None:
+    """Convierte los campos multipart a sus tipos autorizados."""
+    thread_id = str(uuid4())
+
+    respuesta = cliente_formulario.post(
+        "/ask/image",
+        data={
+            "pregunta": "¿Dónde reciclo este residuo?",
+            "thread_id": thread_id,
+            "auto_aprobar": "false",
+            "latitud": "40.4168",
+            "longitud": "-3.7038",
+            "max_steps": "2",
+        },
+        files={
+            "imagen": (
+                "residuo.png",
+                b"contenido de prueba",
+                "image/png",
+            ),
+        },
+    )
+
+    assert respuesta.status_code == 200
+
+    assert respuesta.json() == {
+        "pregunta": "¿Dónde reciclo este residuo?",
+        "thread_id": thread_id,
+        "auto_aprobar": False,
+        "ubicacion": {
+            "latitud": 40.4168,
+            "longitud": -3.7038,
+        },
+        "max_steps": 2,
+    }
+
+
+def test_convertir_consulta_multimodal_defaults(
+    cliente_formulario: TestClient,
+) -> None:
+    """Conserva los valores predeterminados del contrato AskIn."""
+    respuesta = cliente_formulario.post(
+        "/ask/image",
+        data={
+            "pregunta": "Describe esta imagen.",
+        },
+        files={
+            "imagen": (
+                "residuo.png",
+                b"contenido de prueba",
+                "image/png",
+            ),
+        },
+    )
+
+    assert respuesta.status_code == 200
+
+    assert respuesta.json() == {
+        "pregunta": "Describe esta imagen.",
+        "thread_id": None,
+        "auto_aprobar": True,
+        "ubicacion": None,
+        "max_steps": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "campos, codigo",
+    [
+        (
+            {"desconocido": "valor"},
+            ErrorCode.VALIDATION_ERROR,
+        ),
+        (
+            {"auto_aprobar": "yes"},
+            ErrorCode.VALIDATION_ERROR,
+        ),
+        (
+            {"auto_aprobar": "1"},
+            ErrorCode.VALIDATION_ERROR,
+        ),
+        (
+            {"thread_id": "uuid-invalido"},
+            ErrorCode.INVALID_THREAD_ID,
+        ),
+        (
+            {"max_steps": "2.0"},
+            ErrorCode.INVALID_MAX_STEPS,
+        ),
+        (
+            {"max_steps": "0"},
+            ErrorCode.INVALID_MAX_STEPS,
+        ),
+        (
+            {"max_steps": "5"},
+            ErrorCode.INVALID_MAX_STEPS,
+        ),
+        (
+            {"latitud": "40.4168"},
+            ErrorCode.INVALID_LOCATION,
+        ),
+        (
+            {"longitud": "-3.7038"},
+            ErrorCode.INVALID_LOCATION,
+        ),
+        (
+            {"latitud": "91", "longitud": "0"},
+            ErrorCode.INVALID_LOCATION,
+        ),
+        (
+            {"latitud": "0", "longitud": "181"},
+            ErrorCode.INVALID_LOCATION,
+        ),
+        (
+            {"latitud": "NaN", "longitud": "0"},
+            ErrorCode.INVALID_LOCATION,
+        ),
+        (
+            {"latitud": "0", "longitud": "inf"},
+            ErrorCode.INVALID_LOCATION,
+        ),
+    ],
+)
+def test_convertir_consulta_multimodal_invalida(
+    cliente_formulario: TestClient,
+    campos: dict[str, str],
+    codigo: ErrorCode,
+) -> None:
+    """Rechaza conversiones y valores incompatibles."""
+    respuesta = cliente_formulario.post(
+        "/ask/image",
+        data={
+            "pregunta": "Describe esta imagen.",
+            **campos,
+        },
+        files={
+            "imagen": (
+                "residuo.png",
+                b"contenido de prueba",
+                "image/png",
+            ),
+        },
+    )
+
+    assert_error(respuesta, codigo)
+
+
+def test_convertir_consulta_multimodal_duplicada() -> None:
+    """Rechaza formularios con valores escalares ambiguos."""
+    with BytesIO(b"contenido de prueba") as archivo:
+        formulario = FormData([
+            (
+                "imagen",
+                UploadFile(
+                    file=archivo,
+                    filename="residuo.png",
+                ),
+            ),
+            ("pregunta", "Describe esta imagen."),
+            ("auto_aprobar", "true"),
+            ("auto_aprobar", "false"),
+        ])
+
+        with pytest.raises(ApiError) as error:
+            dependencies.convertir_consulta_multimodal(formulario)
+
+    assert error.value.code == ErrorCode.VALIDATION_ERROR
+
+
+def test_convertir_consulta_multimodal_sin_imagen() -> None:
+    """Rechaza una consulta multimodal sin archivo."""
+    formulario = FormData([("pregunta", "Describe esta imagen.")])
+
+    with pytest.raises(ApiError) as error:
+        dependencies.convertir_consulta_multimodal(formulario)
+
+    assert error.value.code == ErrorCode.VALIDATION_ERROR
+
+
+# =========================================================
+# COORDINACIÓN DE CONSULTAS TEXTUALES
+# =========================================================
+
+
+def test_coordinar_consulta_textual_filtrada() -> None:
+    """Resuelve una consulta sin admitir una ejecución costosa."""
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=uuid4(),
+        role=ApiKeyRole.USER,
+    )
+
+    solicitud = AskIn(
+        pregunta="¿Cómo programo una API?",
+        auto_aprobar=False,
+    )
+
+    ejecutor = Mock(spec=EjecutorAsistente)
+
+    with ExitStack() as recursos:
+        resultado, estado = dependencies.coordinar_consulta_textual(
+            Mock(spec=Engine),
+            contexto,
+            solicitud,
+            ControlAdmision(max_workers=1),
+            ejecutor,
+            recursos,
+        )
+
+    assert isinstance(resultado, AskOut)
+    assert resultado.motivo == "fuera_de_dominio"
+    assert resultado.thread_id is None
+    assert resultado.turnos_consumidos == 0
+    assert estado is None
+
+    ejecutor.ejecutar.assert_not_called()
+
+
+@pytest.mark.parametrize("nueva", [True, False])
+def test_coordinar_consulta_textual_admitida(
+    monkeypatch: pytest.MonkeyPatch,
+    nueva: bool,
+) -> None:
+    """Transfiere la consulta preparada al worker correspondiente."""
+    thread_id = uuid4()
+    engine = Mock(spec=Engine)
+
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=uuid4(),
+        role=ApiKeyRole.USER,
+    )
+
+    settings = ApiSettings(ASK_TIMEOUT_SECONDS=5.0)
+    admision = ControlAdmision(settings.AGENT_MAX_WORKERS)
+    limitador = crear_limitador(settings)
+
+    ejecutor = EjecutorAsistente(
+        settings,
+        admision,
+        limitador,
+    )
+
+    estado = None
+
+    if not nueva:
+        estado = crear_estado_producto(
+            thread_id=str(thread_id),
+        )
+
+        estado["turnos_consumidos"] = 1
+
+    def reservar(engine, contexto, hilo, admision, recursos):
+        """Simula la recuperación autorizada y conserva el bloqueo."""
+        assert hilo == thread_id
+
+        recursos.enter_context(
+            admision.reservar_hilo(hilo),
+        )
+
+        return estado
+
+    reserva = Mock(side_effect=reservar)
+
+    monkeypatch.setattr(
+        dependencies,
+        "reservar_hilo_autorizado",
+        reserva,
+    )
+
+    generador = Mock(return_value=str(thread_id))
+
+    monkeypatch.setattr(
+        servicio,
+        "nuevo_thread_id",
+        generador,
+    )
+
+    retorno = (sentinel.respuesta, sentinel.estado)
+
+    worker = Mock(return_value=retorno)
+
+    monkeypatch.setattr(
+        servicio,
+        "ejecutar_turno_worker",
+        worker,
+    )
+
+    solicitud = AskIn(
+        pregunta="  ¿Dónde reciclo una botella de plástico?  ",
+        thread_id=None if nueva else str(thread_id),
+        auto_aprobar=False,
+        ubicacion={
+            "latitud": 40.4168,
+            "longitud": -3.7038,
+        },
+        max_steps=2,
+    )
+
+    try:
+        with ExitStack() as recursos:
+            resultado = dependencies.coordinar_consulta_textual(
+                engine,
+                contexto,
+                solicitud,
+                admision,
+                ejecutor,
+                recursos,
+            )
+
+            assert resultado is retorno
+
+            worker.assert_called_once()
+
+            assert worker.call_args.args == (
+                engine,
+                contexto,
+                thread_id,
+                "¿Dónde reciclo una botella de plástico?",
+            )
+
+            argumentos = worker.call_args.kwargs
+
+            assert argumentos["estado"] is estado
+            assert argumentos["ubicacion"] == solicitud.ubicacion
+            assert argumentos["max_steps"] == 2
+            assert argumentos["imagen_adaptada"] is None
+
+            assert isinstance(
+                argumentos["presupuesto"],
+                PresupuestoEjecucion,
+            )
+
+            with pytest.raises(ApiError) as error:
+                with admision.reservar_hilo(thread_id):
+                    pytest.fail("El hilo debe permanecer reservado.")
+
+            assert error.value.code == ErrorCode.THREAD_BUSY
+
+    finally:
+        ejecutor.cerrar()
+
+    if nueva:
+        generador.assert_called_once()
+        reserva.assert_not_called()
+
+    else:
+        generador.assert_not_called()
+        reserva.assert_called_once()
+
+    with admision.reservar_hilo(thread_id):
+        with admision.reservar_capacidad():
+            pass
+
+
+# =========================================================
+# COORDINACIÓN DE CONSULTAS MULTIMODALES
+# =========================================================
+
+
+def test_coordinar_consulta_multimodal_admitida(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transfiere una imagen adaptada al worker del asistente."""
+    engine = Mock(spec=Engine)
+    thread_id = uuid4()
+
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=uuid4(),
+        role=ApiKeyRole.USER,
+    )
+
+    settings = ApiSettings(ASK_TIMEOUT_SECONDS=5.0)
+
+    admision = ControlAdmision(settings.AGENT_MAX_WORKERS)
+
+    ejecutor = EjecutorAsistente(
+        settings,
+        admision,
+        crear_limitador(settings),
+    )
+
+    generador = Mock(return_value=str(thread_id))
+
+    monkeypatch.setattr(
+        servicio,
+        "nuevo_thread_id",
+        generador,
+    )
+
+    retorno = (sentinel.respuesta, sentinel.estado)
+
+    worker = Mock(return_value=retorno)
+
+    monkeypatch.setattr(
+        servicio,
+        "ejecutar_turno_worker",
+        worker,
+    )
+
+    solicitud = AskIn(
+        pregunta="  Describe esta imagen.  ",
+        auto_aprobar=False,
+        max_steps=2,
+    )
+
+    try:
+        with BytesIO() as archivo:
+            with Image.new("RGB", (100, 50), "white") as imagen:
+                imagen.save(archivo, format="PNG")
+
+            archivo.seek(0)
+
+            entrada = UploadFile(
+                file=archivo,
+                filename="residuo.png",
+            )
+
+            with ExitStack() as recursos:
+                resultado = asyncio.run(
+                    dependencies.coordinar_consulta_multimodal(
+                        engine,
+                        contexto,
+                        solicitud,
+                        entrada,
+                        settings,
+                        admision,
+                        ejecutor,
+                        recursos,
+                    ),
+                )
+
+                assert resultado is retorno
+
+                worker.assert_called_once()
+
+                assert worker.call_args.args == (
+                    engine,
+                    contexto,
+                    thread_id,
+                    "Describe esta imagen.",
+                )
+
+                argumentos = worker.call_args.kwargs
+
+                assert argumentos["estado"] is None
+                assert argumentos["ubicacion"] is None
+                assert argumentos["max_steps"] == 2
+
+                assert isinstance(
+                    argumentos["presupuesto"],
+                    PresupuestoEjecucion,
+                )
+
+                datos, formato = argumentos["imagen_adaptada"]
+
+                assert formato == "PNG"
+
+                with Image.open(BytesIO(datos)) as adaptada:
+                    assert adaptada.size == (100, 50)
+                    assert adaptada.format == "PNG"
+
+                with pytest.raises(ApiError) as error:
+                    with admision.reservar_hilo(thread_id):
+                        pytest.fail("El hilo debe seguir reservado.")
+
+                assert error.value.code == ErrorCode.THREAD_BUSY
+
+    finally:
+        ejecutor.cerrar()
+
+    generador.assert_called_once()
+
+    with admision.reservar_hilo(thread_id):
+        with admision.reservar_capacidad():
+            pass
+
+
+def test_coordinar_consulta_multimodal_filtrada(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Evita admitir consultas visuales ajenas al dominio."""
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=uuid4(),
+        role=ApiKeyRole.USER,
+    )
+
+    solicitud = AskIn(
+        pregunta="¿Cómo programo una API?",
+        auto_aprobar=False,
+    )
+
+    ejecutor = Mock(spec=EjecutorAsistente)
+
+    recepcion = AsyncMock()
+
+    monkeypatch.setattr(
+        dependencies,
+        "recibir_imagen",
+        recepcion,
+    )
+
+    with ExitStack() as recursos:
+        resultado, estado = asyncio.run(
+            dependencies.coordinar_consulta_multimodal(
+                Mock(spec=Engine),
+                contexto,
+                solicitud,
+                Mock(spec=UploadFile),
+                ApiSettings(),
+                ControlAdmision(max_workers=1),
+                ejecutor,
+                recursos,
+            ),
+        )
+
+    assert isinstance(resultado, AskOut)
+    assert resultado.motivo == "fuera_de_dominio"
+    assert resultado.thread_id is None
+    assert resultado.turnos_consumidos == 0
+    assert estado is None
+
+    recepcion.assert_not_called()
+    ejecutor.ejecutar.assert_not_called()
+
+
+def test_coordinar_consulta_multimodal_corrupta() -> None:
+    """Impide admitir una ejecución con una imagen inválida."""
+    contexto = AuthContext(
+        user_id=uuid4(),
+        api_key_id=uuid4(),
+        role=ApiKeyRole.USER,
+    )
+
+    solicitud = AskIn(
+        pregunta="Describe esta imagen.",
+        auto_aprobar=False,
+    )
+
+    ejecutor = Mock(spec=EjecutorAsistente)
+
+    with BytesIO(b"contenido invalido") as archivo:
+        entrada = UploadFile(
+            file=archivo,
+            filename="residuo.png",
+        )
+
+        with pytest.raises(ApiError) as error:
+            with ExitStack() as recursos:
+                asyncio.run(
+                    dependencies.coordinar_consulta_multimodal(
+                        Mock(spec=Engine),
+                        contexto,
+                        solicitud,
+                        entrada,
+                        ApiSettings(),
+                        ControlAdmision(max_workers=1),
+                        ejecutor,
+                        recursos,
+                    ),
+                )
+
+    assert error.value.code == ErrorCode.IMAGE_CORRUPTED
+
+    ejecutor.ejecutar.assert_not_called()
+
+
+# =========================================================
+# REVALIDACIÓN FINAL DE AUTORIZACIÓN
+# =========================================================
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("modalidad", ["anon", "user", "sesion"])
+def test_autorizacion_final_valida(
+    app: FastAPI,
+    clean_db: Engine,
+    auth_data: dict[str, str],
+    modalidad: str,
+) -> None:
+    """Revalida las modalidades autorizadas de acceso al agente."""
+    store = app.state.session_store
+
+    nombre = "anon" if modalidad == "anon" else "user"
+
+    contexto = AuthContext(
+        user_id=(
+            None
+            if modalidad == "anon"
+            else UUID(auth_data["user_id"])
+        ),
+        api_key_id=UUID(auth_data[f"id_{nombre}"]),
+        role=(
+            ApiKeyRole.FREE
+            if modalidad == "anon"
+            else ApiKeyRole.USER
+        ),
+    )
+
+    if modalidad == "sesion":
+        headers = _bearer_headers(auth_data, "user")
+    else:
+        headers = {
+            "X-API-Key": auth_data[f"secret_{nombre}"],
+        }
+
+    request = Request({
+        "type": "http",
+        "headers": [
+            (nombre.lower().encode(), valor.encode())
+            for nombre, valor in headers.items()
+        ],
+    })
+
+    thread_id = uuid4()
+
+    with Session(clean_db) as session:
+        db.create_conversation(
+            session,
+            thread_id,
+            contexto.api_key_id,
+        )
+
+        session.commit()
+
+    with Session(clean_db) as session:
+        with dependencies.autorizacion_final(
+            session,
+            request,
+            contexto,
+            store,
+            thread_id=thread_id,
+        ):
+            session.commit()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "caso, codigo",
+    [
+        ("clave_inactiva", ErrorCode.API_KEY_INACTIVE),
+        ("usuario_inactivo", ErrorCode.USER_INACTIVE),
+        ("sesion_revocada", ErrorCode.INVALID_SESSION),
+        ("sesion_caducada", ErrorCode.SESSION_EXPIRED),
+        ("hilo_ajeno", ErrorCode.THREAD_NOT_FOUND),
+    ],
+)
+def test_autorizacion_final_rechazada(
+    app: FastAPI,
+    clean_db: Engine,
+    auth_data: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caso: str,
+    codigo: ErrorCode,
+) -> None:
+    """Impide finalizar operaciones que han perdido autorización."""
+    store = app.state.session_store
+
+    contexto = AuthContext(
+        user_id=UUID(auth_data["user_id"]),
+        api_key_id=UUID(auth_data["id_user"]),
+        role=ApiKeyRole.USER,
+    )
+
+    headers = {
+        "X-API-Key": auth_data["secret_user"],
+    }
+
+    if caso == "sesion_revocada":
+        headers = _bearer_headers(auth_data, "user")
+
+        store.revoke(auth_data["token"])
+
+    elif caso == "sesion_caducada":
+        reloj = Mock(return_value=1000.0)
+
+        monkeypatch.setattr(security, "monotonic", reloj)
+
+        store = SessionStore(ttl_seconds=1)
+
+        token, _ = store.create(contexto.user_id)
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-API-Key-Id": str(contexto.api_key_id),
+        }
+
+        reloj.return_value = 1001.0
+
+    request = Request({
+        "type": "http",
+        "headers": [
+            (nombre.lower().encode(), valor.encode())
+            for nombre, valor in headers.items()
+        ],
+    })
+
+    thread_id = uuid4()
+
+    with Session(clean_db) as session:
+        if caso == "clave_inactiva":
+            clave = db.get_api_key_by_id(
+                session,
+                contexto.api_key_id,
+            )
+
+            clave.is_active = False
+            session.add(clave)
+
+        elif caso == "usuario_inactivo":
+            usuario = db.get_user_by_id(
+                session,
+                contexto.user_id,
+            )
+
+            usuario.is_active = False
+            session.add(usuario)
+
+        propietario = (
+            UUID(auth_data["id_other"])
+            if caso == "hilo_ajeno"
+            else contexto.api_key_id
+        )
+
+        db.create_conversation(
+            session,
+            thread_id,
+            propietario,
+        )
+
+        session.commit()
+
+    with Session(clean_db) as session:
+        with pytest.raises(ApiError) as error:
+            with dependencies.autorizacion_final(
+                session,
+                request,
+                contexto,
+                store,
+                thread_id=thread_id,
+            ):
+                pytest.fail("No debe autorizarse la operación.")
+
+    assert error.value.code == codigo
+
+
+# =========================================================
+# FINALIZACIÓN Y PERSISTENCIA DE RESULTADOS
+# =========================================================
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "caso",
+    ["aprobado", "rechazado", "pendiente", "previo"],
+)
+def test_finalizar_resultado(
+    app: FastAPI,
+    clean_db: Engine,
+    auth_data: dict[str, str],
+    caso: str,
+) -> None:
+    """Persiste exclusivamente los turnos resueltos mediante HITL."""
+    contexto = AuthContext(
+        user_id=UUID(auth_data["user_id"]),
+        api_key_id=UUID(auth_data["id_user"]),
+        role=ApiKeyRole.USER,
+    )
+
+    request = Request({
+        "type": "http",
+        "headers": [
+            (
+                b"x-api-key",
+                auth_data["secret_user"].encode(),
+            ),
+        ],
+    })
+
+    store = app.state.session_store
+    admision = ControlAdmision(max_workers=1)
+
+    thread_id = uuid4()
+
+    pregunta = "¿Dónde tiro una botella de plástico?"
+    propuesta = "Deposítala en el contenedor amarillo."
+
+    estado = None
+
+    if caso == "previo":
+        resultado = dependencies.filtrar_entrada(
+            "¿Cómo programo una API?",
+        )
+
+        assert resultado is not None
+
+    else:
+        with Session(clean_db) as session:
+            db.create_conversation(
+                session,
+                thread_id,
+                contexto.api_key_id,
+            )
+
+            session.commit()
+
+        estado = crear_estado_producto(
+            thread_id=str(thread_id),
+        )
+
+        estado.update({
+            "pedido": pregunta,
+            "pedido_original": pregunta,
+            "respuesta": propuesta,
+            "plan": [
+                "Identificar el residuo.",
+                "Comprobar su destino.",
+            ],
+            "turnos_consumidos": 1,
+            "pendiente_hitl": True,
+            "approval_id": str(uuid4()),
+            "abstencion": False,
+            "estado_evidencia": "suficiente",
+        })
+
+        if caso in ("aprobado", "rechazado"):
+            aprobado = caso == "aprobado"
+
+            estado["historial_turnos"] = registrar_turno(
+                estado,
+                aprobado=aprobado,
+            )
+
+            estado.update({
+                "plan_aprobado": aprobado,
+                "done": aprobado,
+                "pendiente_hitl": False,
+                "approval_id": None,
+            })
+
+            if not aprobado:
+                estado.update({
+                    "respuesta": (
+                        "Plan rechazado. Puedes reformular tu consulta."
+                    ),
+                    "plan": [],
+                    "abstencion": True,
+                    "estado_evidencia": "insuficiente",
+                })
+
+        resultado = to_ask_out(estado)
+
+    with ExitStack() as recursos:
+        if estado is not None:
+            recursos.enter_context(
+                admision.reservar_hilo(thread_id),
+            )
+
+        respuesta = dependencies.finalizar_resultado(
+            clean_db,
+            request,
+            contexto,
+            store,
+            resultado,
+            estado,
+            admision,
+        )
+
+        assert respuesta is resultado
+
+    with Session(clean_db) as session:
+        mensajes = db.list_messages(session, thread_id)
+
+        if caso in ("aprobado", "rechazado"):
+            assert len(mensajes) == 2
+
+            assert mensajes[0].role == MessageRole.USER
+            assert mensajes[0].content == pregunta
+            assert mensajes[0].turn_number == 1
+
+            assert mensajes[1].role == MessageRole.ASSISTANT
+            assert mensajes[1].content == resultado.respuesta
+            assert mensajes[1].turn_number == 1
+
+            if caso == "rechazado":
+                assert mensajes[1].content != propuesta
+
+        else:
+            assert mensajes == []
+
+
+# =========================================================
+# FALLOS DE PERSISTENCIA Y CONSISTENCIA
+# =========================================================
+
+
+@pytest.fixture
+def turno_pendiente_persistencia(
+    clean_db: Engine,
+    auth_data: dict[str, str],
+) -> tuple:
+    """Prepara un turno resuelto con historial SQL anterior."""
+    contexto = AuthContext(
+        user_id=UUID(auth_data["user_id"]),
+        api_key_id=UUID(auth_data["id_user"]),
+        role=ApiKeyRole.USER,
+    )
+
+    request = Request({
+        "type": "http",
+        "headers": [
+            (b"x-api-key", auth_data["secret_user"].encode()),
+        ],
+    })
+
+    thread_id = uuid4()
+
+    with Session(clean_db) as session:
+        db.create_conversation(
+            session,
+            thread_id,
+            contexto.api_key_id,
+        )
+
+        db.save_turn(
+            session,
+            thread_id,
+            1,
+            "Pregunta anterior.",
+            "Respuesta anterior.",
+        )
+
+        session.commit()
+
+    pregunta = "¿Dónde tiro una botella de plástico?"
+    propuesta = "Deposítala en el contenedor amarillo."
+
+    estado = crear_estado_producto(
+        thread_id=str(thread_id),
+    )
+
+    estado.update({
+        "pedido": pregunta,
+        "pedido_original": pregunta,
+        "respuesta": propuesta,
+        "plan": [
+            "Identificar el residuo.",
+            "Comprobar su destino.",
+        ],
+        "turnos_consumidos": 2,
+        "abstencion": False,
+        "estado_evidencia": "suficiente",
+    })
+
+    estado["historial_turnos"] = registrar_turno(
+        estado,
+        aprobado=True,
+    )
+
+    estado.update({
+        "done": True,
+        "plan_aprobado": True,
+    })
+
+    resultado = to_ask_out(estado)
+
+    return request, contexto, thread_id, resultado, estado
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "caso, codigo",
+    [
+        ("duplicado", ErrorCode.INTERNAL_SERVER_ERROR),
+        ("revocacion", ErrorCode.API_KEY_INACTIVE),
+        ("rollback", ErrorCode.INTERNAL_SERVER_ERROR),
+        ("commit_incierto", ErrorCode.SERVICE_UNAVAILABLE),
+    ],
+)
+def test_finalizar_resultado_fallo(
+    app: FastAPI,
+    clean_db: Engine,
+    turno_pendiente_persistencia: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+    caso: str,
+    codigo: ErrorCode,
+) -> None:
+    """Protege el historial y el checkpoint ante fallos definitivos."""
+    request, contexto, thread_id, resultado, estado = (
+        turno_pendiente_persistencia
+    )
+
+    store = app.state.session_store
+    admision = ControlAdmision(max_workers=1)
+
+    if caso == "duplicado":
+        with Session(clean_db) as session:
+            db.save_turn(
+                session,
+                thread_id,
+                2,
+                "Pregunta duplicada.",
+                "Respuesta duplicada.",
+            )
+
+            session.commit()
+
+    elif caso == "revocacion":
+        with Session(clean_db) as session:
+            clave = db.get_api_key_by_id(
+                session,
+                contexto.api_key_id,
+            )
+
+            clave.is_active = False
+            session.add(clave)
+            session.commit()
+
+    def escritura_invalida(
+        session: Session,
+        hilo: UUID,
+        numero: int,
+        pregunta: str,
+        respuesta: str,
+    ) -> None:
+        """Provoca un fallo SQL después de insertar el primer mensaje."""
+        session.add(Message(
+            thread_id=hilo,
+            turn_number=numero,
+            role=MessageRole.USER,
+            content=pregunta,
+        ))
+
+        session.flush()
+
+        session.add(Message(
+            thread_id=hilo,
+            turn_number=numero,
+            role=MessageRole.ASSISTANT,
+            content="",
+        ))
+
+        session.flush()
+
+    commit_original = Session.commit
+
+    def commit_incierto(session: Session) -> None:
+        """Simula una pérdida de conexión tras confirmar el commit."""
+        commit_original(session)
+
+        raise OperationalError(
+            None,
+            None,
+            Exception("Fallo de conexión simulado."),
+            connection_invalidated=True,
+        )
+
+    guardar = Mock(wraps=db.save_turn)
+
+    with monkeypatch.context() as parche:
+        if caso == "rollback":
+            guardar = Mock(side_effect=escritura_invalida)
+
+        parche.setattr(db, "save_turn", guardar)
+
+        if caso == "commit_incierto":
+            parche.setattr(Session, "commit", commit_incierto)
+
+        with admision.reservar_hilo(thread_id):
+            with pytest.raises(ApiError) as error:
+                dependencies.finalizar_resultado(
+                    clean_db,
+                    request,
+                    contexto,
+                    store,
+                    resultado,
+                    estado,
+                    admision,
+                )
+
+            assert error.value.code == codigo
+
+    if caso in ("duplicado", "revocacion"):
+        guardar.assert_not_called()
+    else:
+        guardar.assert_called_once()
+
+    with Session(clean_db) as session:
+        mensajes = db.list_messages(session, thread_id)
+
+        assert mensajes[0].content == "Pregunta anterior."
+        assert mensajes[1].content == "Respuesta anterior."
+
+        if caso in ("rollback", "revocacion"):
+            assert len(mensajes) == 2
+
+        elif caso == "duplicado":
+            assert len(mensajes) == 4
+            assert mensajes[2].content == "Pregunta duplicada."
+            assert mensajes[3].content == "Respuesta duplicada."
+
+        else:
+            assert len(mensajes) == 4
+            assert mensajes[3].content == resultado.respuesta
+
+    with pytest.raises(ApiError) as error:
+        with admision.reservar_hilo(thread_id):
+            pytest.fail("No debe reutilizarse un hilo inconsistente.")
+
+    assert error.value.code == ErrorCode.THREAD_STATE_LOST
+
+
+# =========================================================
+# INTEGRACIÓN HTTP DEL HISTORIAL
+# =========================================================
+
+
+@pytest.fixture
+def cliente_historial_real(
+    app: FastAPI,
+    thread_data: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[TestClient]:
+    """Utiliza las rutas reales con recursos aislados de pruebas."""
+    for nombre in (
+        "settings",
+        "engine",
+        "session_store",
+        "rate_limiter",
+    ):
+        monkeypatch.setattr(
+            aplicacion_real.state,
+            nombre,
+            getattr(app.state, nombre),
+            raising=False,
+        )
+
+    cliente = TestClient(aplicacion_real)
+
+    try:
+        yield cliente
+
+    finally:
+        cliente.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "modalidad",
+    ["clave", "sesion"],
+)
+def test_historial_http_real(
+    cliente_historial_real: TestClient,
+    thread_data: dict[str, str],
+    modalidad: str,
+) -> None:
+    """Comprueba listado, detalle y mensajes en las rutas reales."""
+    thread_id = thread_data["thread_user"]
+    api_key_id = thread_data["id_user"]
+
+    if modalidad == "clave":
+        headers = {
+            "X-API-Key": thread_data["secret_user"],
+        }
+
+        ruta = "/threads"
+
+    else:
+        headers = _bearer_headers(thread_data)
+        ruta = f"/api-keys/{api_key_id}/threads"
+
+    listado = cliente_historial_real.get(
+        ruta,
+        headers=headers,
+    )
+
+    assert listado.status_code == 200
+    assert len(listado.json()) == 1
+    assert listado.json()[0]["thread_id"] == thread_id
+
+    detalle = cliente_historial_real.get(
+        f"{ruta}/{thread_id}",
+        headers=headers,
+    )
+
+    assert detalle.status_code == 200
+    assert detalle.json() == listado.json()[0]
+
+    mensajes = cliente_historial_real.get(
+        f"{ruta}/{thread_id}/messages",
+        headers=headers,
+    )
+
+    assert mensajes.status_code == 200
+
+    assert [
+        mensaje["role"]
+        for mensaje in mensajes.json()
+    ] == ["user", "assistant"]
+
+    assert [
+        mensaje["content"]
+        for mensaje in mensajes.json()
+    ] == ["Pregunta user", "Respuesta user"]
+
+    for mensaje in mensajes.json():
+        assert set(mensaje) == {
+            "role",
+            "content",
+            "created_at",
+        }
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "caso, codigo",
+    [
+        ("free", ErrorCode.INSUFFICIENT_PERMISSIONS),
+        ("hilo_ajeno", ErrorCode.THREAD_NOT_FOUND),
+        ("clave_ajena", ErrorCode.API_KEY_NOT_FOUND),
+        ("uuid_invalido", ErrorCode.INVALID_THREAD_ID),
+    ],
+)
+def test_historial_http_real_rechazado(
+    cliente_historial_real: TestClient,
+    thread_data: dict[str, str],
+    caso: str,
+    codigo: ErrorCode,
+) -> None:
+    """Comprueba los errores de autorización y validación reales."""
+    headers = {
+        "X-API-Key": thread_data["secret_user"],
+    }
+
+    if caso == "free":
+        headers = {
+            "X-API-Key": thread_data["secret_free"],
+        }
+
+        ruta = "/threads"
+
+    elif caso == "hilo_ajeno":
+        thread_id = thread_data["thread_other"]
+        ruta = f"/threads/{thread_id}/messages"
+
+    elif caso == "clave_ajena":
+        headers = _bearer_headers(thread_data)
+        api_key_id = thread_data["id_other"]
+        ruta = f"/api-keys/{api_key_id}/threads"
+
+    else:
+        ruta = "/threads/uuid-invalido"
+
+    respuesta = cliente_historial_real.get(
+        ruta,
+        headers=headers,
+    )
+
+    assert_error(respuesta, codigo)
