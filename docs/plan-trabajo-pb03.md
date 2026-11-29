@@ -180,21 +180,17 @@ api/dependencies.py y api/request_context.py.
 
 **Decisiones:** D73–D109.
 
-**Validación:** 1680 pruebas superadas en 11,52 segundos,
-sin fallos ni omisiones.
+**Validación:** 1680 pruebas superadas en 11,52 segundos, sin fallos ni omisiones.
 
 **Evidencias:** [Validación de la fase 04](../entregables/evidencias/fase-04-autenticacion-autorizacion.md).
 
-**Finalización:** identidades, permisos y gestión de credenciales
-implementados y validados.
+**Finalización:** identidades, permisos y gestión de credenciales implementados y validados.
 
 **Integración:** PR #6 integrado en develop.
 
 **Referencia:** especificaciones 12, 13, 14 y 15.
 
-Los límites temporales de seguridad se implementarán en la fase 07.
-La autorización final del asistente y los endpoints definitivos
-se integrarán en la fase 08.
+Los límites temporales de seguridad se implementarán en la fase 07. La autorización final del asistente y los endpoints definitivos se integrarán en la fase 08.
 
 ### Fase 05 — Adaptación del núcleo
 
@@ -361,44 +357,50 @@ El backend dispone de 29 operaciones HTTP tras incorporar GET /auth/api-key.
 
 **Rama estable:** main.
 
-**Rama de correcciones, si procede:** fix/render-deployment.
-
 **Dependencia:** fase 10.
 
-- [ ] Comprobar condiciones vigentes, región y capacidad de Render.
-- [ ] Crear PostgreSQL gestionado y preparar credenciales.
-- [ ] Integrar la versión candidata en main.
-- [ ] Crear el Web Service y configurar Docker, entorno y health check.
-- [ ] Desplegar y revisar los registros.
-- [ ] Validar HTTPS, Swagger y funcionalidades protegidas.
-- [ ] Conectar Streamlit mediante la URL remota.
-- [ ] Comprobar disponibilidad y conservación de datos durante la evaluación.
+- [x] Comprobar condiciones vigentes, región y capacidad de Render.
+- [x] Crear PostgreSQL gestionado y preparar credenciales.
+- [x] Integrar la versión candidata en main.
+- [x] Crear el Web Service y configurar Docker, entorno y health check.
+- [x] Desplegar y revisar los registros.
+- [x] Validar HTTPS, Swagger y funcionalidades protegidas.
+- [x] Conectar Streamlit mediante la URL remota.
+- [ ] Comprobar disponibilidad durante todo el periodo de evaluación.
 
-**Finalización:** backend público HTTPS operativo.
+**Resultado:** backend público HTTPS operativo y conservación del historial después de reiniciar el Web Service.
+
+**URL:** https://reciclatia-api.onrender.com
 
 **Referencia:** [operaciones-despliegue.md](operaciones-despliegue.md).
 
+**Evidencias:** [Fase 11 — Render](../entregables/evidencias/fase-11-render.md).
+
 ### Fase 12 — Validación final y entrega
 
-**Rama:** docs/pb03-delivery.
+**Rama:** docs/reciclatia.
 
 **Dependencias:** fases anteriores.
 
-- [ ] Ejecutar la validación final conforme al plan de pruebas.
-- [ ] Comprobar persistencia después de redeploy y tratamiento de checkpoints perdidos.
-- [ ] Validar rollback y documentar los tres escenarios de fallo académicos.
-- [ ] Medir rendimiento y consumo.
-- [ ] Consultar tarifas vigentes y estimar costes.
-- [ ] Completar README.md.
-- [ ] Completar docs/manual_uso.md.
-- [ ] Completar entregables/informe_decisiones.md.
-- [ ] Organizar las evidencias de ejecución.
-- [ ] Preparar y verificar la credencial de evaluación.
+- [x] Ejecutar la regresión final.
+- [x] Comprobar persistencia después de reiniciar el backend.
+- [x] Comprobar el tratamiento de checkpoints perdidos.
+- [x] Documentar el procedimiento de rollback.
+- [x] Validar los tres escenarios de fallo académicos.
+- [x] Registrar las mediciones de recursos disponibles.
+- [x] Consultar tarifas vigentes y estimar costes.
+- [x] Completar README.md.
+- [x] Completar docs/manual_uso.md.
+- [x] Completar entregables/informe_decisiones.md.
+- [x] Organizar las evidencias de ejecución.
+- [ ] Verificar la credencial de evaluación.
 - [ ] Revisar secretos, commit final y disponibilidad del servicio.
 - [ ] Enviar la URL y facilitar la credencial por canal privado.
 - [ ] Preparar la presentación.
 
-**Finalización:** entrega realizada, accesible y respaldada por evidencias reales.
+**Limitaciones:** no se ha ejecutado un rollback real ni una prueba de carga completa.
+
+**Evidencias:** [Fase 12 — Validación final](../entregables/evidencias/fase-12-validacion-final.md).
 
 ## 4. Dependencias y camino crítico
 
