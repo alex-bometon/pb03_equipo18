@@ -321,17 +321,13 @@ La integración definitiva con FastAPI se realizará en la fase 08.
 
 **Archivos:** app.py, api_client.py y componentes de pruebas asociados.
 
-**Resultado:** interfaz migrada a cliente HTTP, con autenticación,
-consultas textuales y multimodales, HITL e historial persistente.
+**Resultado:** interfaz migrada a cliente HTTP, con autenticación, consultas textuales y multimodales, HITL e historial persistente.
 
-El backend dispone de 29 operaciones HTTP tras incorporar
-GET /auth/api-key.
+El backend dispone de 29 operaciones HTTP tras incorporar GET /auth/api-key.
 
-**Estado:** implementada y validada funcionalmente en los recorridos
-principales. Pendiente de cierre de evidencias e integración.
+**Estado:** implementada y validada funcionalmente en los recorridos principales. Pendiente de cierre de evidencias e integración.
 
-**Finalización:** interfaz funcional mediante HTTP, sin dependencia
-operativa directa de LangGraph ni PostgreSQL.
+**Finalización:** interfaz funcional mediante HTTP, sin dependencia operativa directa de LangGraph ni PostgreSQL.
 
 **Referencia:** especificación 07.
 
@@ -339,23 +335,27 @@ operativa directa de LangGraph ni PostgreSQL.
 
 ### Fase 10 — Docker y validación local
 
-**Rama:** feature/docker-deployment.
+**Rama:** feature/docker.
 
 **Dependencias:** fases 01 a 09.
 
-- [ ] Crear Dockerfile y .dockerignore.
-- [ ] Incorporar los recursos documentales y reconstruir ChromaDB durante el build.
-- [ ] Verificar la construcción sin credenciales de Gemini.
-- [ ] Configurar el arranque del backend y PORT.
-- [ ] Ejecutar Docker y PostgreSQL en local.
-- [ ] Validar health, Swagger, consultas, HITL, historial y Streamlit.
-- [ ] Medir consumo y comprobar compatibilidad de infraestructura.
+- [x] Crear Dockerfile y .dockerignore.
+- [x] Incorporar los recursos documentales y reconstruir ChromaDB durante el build.
+- [x] Verificar la construcción sin credenciales de Gemini.
+- [x] Configurar el arranque del backend y PORT.
+- [x] Ejecutar Docker y PostgreSQL en local.
+- [x] Validar health, Swagger, consultas, HITL, historial y Streamlit.
+- [x] Medir consumo y comprobar compatibilidad de infraestructura.
 
 **Archivos:** Dockerfile, .dockerignore, configuración de despliegue.
 
 **Finalización:** producto completo ejecutado y validado mediante Docker.
 
 **Referencia:** especificación 16.
+
+**Resultado:** backend contenerizado y conectado a PostgreSQL. Imagen de 1,53 GB, consumo inicial de 157,8 MiB de RAM e índice ChromaDB de 5,3 MB.
+
+**Evidencias:** [Fase 10 — Docker](../entregables/evidencias/fase-10-docker.md).
 
 ### Fase 11 — Despliegue en Render
 
