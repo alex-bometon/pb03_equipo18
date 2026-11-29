@@ -2045,3 +2045,87 @@ def test_listado_conversaciones_incompatible(
 
     with pytest.raises(RespuestaIncompatible):
         cliente.list_threads(API_KEY_SECRET)
+
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        ApiKeyRole.FREE,
+        ApiKeyRole.USER,
+        ApiKeyRole.ADMIN,
+    ],
+)
+def test_get_api_key_identity_correcto(
+    respuesta_api_key,
+    role,
+):
+    respuesta_api_key["role"] = role.value
+
+    def handler(request):
+        assert request.method == "GET"
+        assert request.url.path == "/auth/api-key"
+        assert request.headers["X-API-Key"] == API_KEY_SECRET
+        assert request.extensions["timeout"]["read"] == 10.0
+
+        assert "Authorization" not in request.headers
+        assert "X-API-Key-Id" not in request.headers
+        assert request.content == b""
+
+        return httpx.Response(
+            200,
+            json=respuesta_api_key,
+        )
+
+    cliente = ApiClient(
+        BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+
+    resultado = cliente.get_api_key_identity(API_KEY_SECRET)
+
+    assert isinstance(resultado, ApiKeyOut)
+    assert resultado.id == KEY_ID
+    assert resultado.role == role
+    assert not hasattr(resultado, "api_key")
+
+
+def test_get_api_key_identity_invalida():
+    cliente = ApiClient(
+        BASE_URL,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                401,
+                json={
+                    "code": "INVALID_API_KEY",
+                    "message": "Credencial no válida.",
+                    "request_id": REQUEST_ID,
+                },
+            )
+        ),
+    )
+
+    with pytest.raises(ErrorHTTP) as exc:
+        cliente.get_api_key_identity(API_KEY_SECRET)
+
+    assert exc.value.status_code == 401
+    assert exc.value.error.code.value == "INVALID_API_KEY"
+
+
+def test_get_api_key_identity_no_admite_secreto(
+    respuesta_api_key,
+):
+    respuesta_api_key["api_key"] = API_KEY_SECRET
+
+    cliente = ApiClient(
+        BASE_URL,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json=respuesta_api_key,
+            )
+        ),
+    )
+
+    with pytest.raises(RespuestaIncompatible):
+        cliente.get_api_key_identity(API_KEY_SECRET)

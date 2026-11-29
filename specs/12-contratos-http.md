@@ -75,6 +75,16 @@ Requieren una sesión válida.
 | GET | /api-keys | — | 200 list[ApiKeyOut] |
 | GET | /api-keys/{api_key_id} | — | 200 ApiKeyOut |
 
+La siguiente operación requiere una API key original, no una sesión autenticada.
+
+| Método | Ruta | Entrada | Éxito |
+|---|---|---|---|
+| GET | /auth/api-key | — | 200 ApiKeyOut |
+
+Devuelve exclusivamente los metadatos de la credencial utilizada. Admite claves Free, User y Admin activas. No devuelve secretos ni hashes y registra el último uso autorizado.
+
+La respuesta incluye Cache-Control: no-store.
+
 ### 3.4. Historial mediante sesión
 
 Requiere una sesión válida y propiedad de la clave Free o User.

@@ -415,7 +415,7 @@ Los procedimientos de Git e integración se establecen en [flujo-desarrollo.md](
 
 ## 5. Decisiones técnicas
 
-Las decisiones D01–D118 han sido aprobadas y se encuentran recogidas en las especificaciones y documentos de referencia.
+Las decisiones D01–D126 han sido aprobadas y se encuentran recogidas en las especificaciones y documentos de referencia.
 
 | ID | Decisión | Referencia |
 |---|---|---|
@@ -537,6 +537,14 @@ Las decisiones D01–D118 han sido aprobadas y se encuentran recogidas en las es
 | D116 | Timeout de transporte de Gemini de 45 segundos | 15 |
 | D117 | Un único reintento explícito en generación RAG y ninguno en las demás operaciones del asistente | 03, 15 |
 | D118 | Exclusión de errores 429 de los reintentos automáticos durante las consultas | 03, 15 |
+| D119 | Cliente HTTP en api_client.py en la raíz del proyecto | 07, 11 |
+| D120 | Uso de httpx para las comunicaciones del cliente | 07 |
+| D121 | Cliente HTTP síncrono | 07 |
+| D122 | Construcción centralizada de cabeceras | 07, 12 |
+| D123 | Diferenciación de errores HTTP, transporte y contrato | 07, 12 |
+| D124 | Reutilización de contratos públicos de api.schemas sin inicializar el backend | 07, 12 |
+| D125 | Cliente sin estado conversacional ni dependencia de Streamlit | 07 |
+| D126 | GET /auth/api-key para identificar credenciales originales | 07, 12, 14 |
 
 Su contenido no se reproducirá en este plan.
 

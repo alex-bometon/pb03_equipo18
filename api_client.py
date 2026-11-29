@@ -405,6 +405,18 @@ class ApiClient:
             headers=_cabeceras(session_token=session_token),
         )
     
+    def get_api_key_identity(
+        self,
+        api_key: str,
+    ) -> ApiKeyOut:
+        """Consulta la identidad de una API key original."""
+        return self._peticion(
+            "GET",
+            "/auth/api-key",
+            TypeAdapter(ApiKeyOut),
+            headers=_cabeceras(api_key=api_key),
+        )
+    
     def update_password(
         self,
         solicitud: PasswordChangeIn,

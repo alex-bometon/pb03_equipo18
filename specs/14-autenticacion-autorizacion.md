@@ -281,6 +281,10 @@ Deberá comprobar:
 
 El rol se obtendrá exclusivamente del registro persistido.
 
+La operación GET /auth/api-key permitirá consultar los metadatos de la credencial original autenticada mediante ApiKeyOut.
+
+La operación reutilizará la autenticación, el límite HTTP y la revalidación de autorización existentes. No consumirá una cuota comercial de consultas al asistente.
+
 ### 6.3. Sesión
 
 El backend localizará la sesión mediante el hash del token, comprobará su vigencia y verificará el estado actual del usuario en PostgreSQL.

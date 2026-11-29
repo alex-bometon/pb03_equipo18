@@ -11,7 +11,7 @@ from io import BytesIO
 from math import isfinite
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pandas as pd
 import streamlit as st
@@ -31,8 +31,20 @@ from config import (
     MAX_TURNS_DEFAULT,
     MAX_TURNS_LIMIT,
 )
+from api.schemas import (
+    ApiKeyCreatedOut,
+    ApiKeyCreateIn,
+    ApiKeyOut,
+    AskOut,
+    LoginIn,
+    PasswordChangeIn,
+    RegisterIn,
+    UserOut,
+)
+from api_client import ApiClient
 from src.agent import aprobar_plan, nuevo_thread_id, procesar_turno
 from src.state import EstadoProducto, crear_estado_producto
+from src.enums import ApiKeyRole
 
 
 # =========================================================
@@ -76,44 +88,80 @@ EJEMPLOS = (
 
 
 def _iniciar_sesion() -> None:
-    """Inicializa una conversación por sesión de navegador."""
-    if "rt_max_turns" not in st.session_state:
-        st.session_state.rt_max_turns = MAX_TURNS_DEFAULT
-    if "rt_max_steps" not in st.session_state:
-        st.session_state.rt_max_steps = MAX_STEPS_DEFAULT
-    if "rt_usar_ubicacion" not in st.session_state:
-        st.session_state.rt_usar_ubicacion = False
-    if "rt_latitud" not in st.session_state:
-        st.session_state.rt_latitud = 40.4168
-    if "rt_longitud" not in st.session_state:
-        st.session_state.rt_longitud = -3.7038
-    if "rt_mostrar_mapa" not in st.session_state:
-        st.session_state.rt_mostrar_mapa = True
-    if "rt_mostrar_debug" not in st.session_state:
-        st.session_state.rt_mostrar_debug = False
-    if "rt_version_imagen" not in st.session_state:
-        st.session_state.rt_version_imagen = 0
-    if "rt_aviso" not in st.session_state:
-        st.session_state.rt_aviso = None
-    if "rt_thread_id" not in st.session_state:
-        _nueva_conversacion()
+    """Inicializa el estado de presentación del consumidor."""
+    valores = {
+        "rt_thread_id": None,
+        "rt_estado": None,
+        "rt_mensajes": [],
+        "rt_peticion_en_curso": False,
+        "rt_hilo_disponible": True,
+        "rt_modo_acceso": None,
+        "rt_session_token": None,
+        "rt_usuario": None,
+        "rt_api_key": None,
+        "rt_api_key_id": None,
+        "rt_rol": None,
+        "rt_api_keys": [],
+        "rt_max_steps": MAX_STEPS_DEFAULT,
+        "rt_usar_ubicacion": False,
+        "rt_latitud": None,
+        "rt_longitud": None,
+        "rt_mostrar_mapa": True,
+        "rt_mostrar_debug": False,
+        "rt_version_imagen": 0,
+        "rt_aviso": None,
+        "rt_historial": [],
+        "rt_historial_hilo": None,
+        "rt_historial_mensajes": [],
+    }
+
+    for clave, valor in valores.items():
+        st.session_state.setdefault(clave, valor)
+
+
+def _limpiar_contexto() -> None:
+    """Elimina el contexto visual y operativo de la conversación."""
+    st.session_state.update({
+        "rt_thread_id": None,
+        "rt_estado": None,
+        "rt_mensajes": [],
+        "rt_peticion_en_curso": False,
+        "rt_hilo_disponible": True,
+        "rt_usar_ubicacion": False,
+        "rt_latitud": None,
+        "rt_longitud": None,
+        "rt_historial": [],
+        "rt_historial_hilo": None,
+        "rt_historial_mensajes": [],
+        "rt_aviso": None,
+    })
+
+    st.session_state["rt_version_imagen"] += 1
 
 
 def _nueva_conversacion() -> None:
-    """Crea un hilo aislado y conserva solo ajustes no sensibles."""
-    hilo = nuevo_thread_id()
-    st.session_state.rt_thread_id = hilo
-    st.session_state.rt_estado = crear_estado_producto(
-        thread_id=hilo,
-        max_turns=st.session_state.rt_max_turns,
-    )
-    st.session_state.rt_mensajes = []
-    st.session_state.rt_usar_ubicacion = False
-    st.session_state.rt_version_imagen += 1
-    st.session_state.rt_aviso = (
+    """Reinicia la conversación conservando la credencial activa."""
+    _limpiar_contexto()
+
+    st.session_state["rt_aviso"] = (
         "info",
         "Nueva conversación iniciada. La ubicación se ha desactivado.",
     )
+
+
+def _limpiar_autenticacion() -> None:
+    """Elimina las credenciales y los datos protegidos locales."""
+    _limpiar_contexto()
+
+    st.session_state.update({
+        "rt_modo_acceso": None,
+        "rt_session_token": None,
+        "rt_usuario": None,
+        "rt_api_key": None,
+        "rt_api_key_id": None,
+        "rt_rol": None,
+        "rt_api_keys": [],
+    })
 
 
 def _mostrar_aviso() -> None:
@@ -131,9 +179,312 @@ def _mostrar_aviso() -> None:
         st.info(mensaje)
 
 
-def _estado() -> EstadoProducto:
-    """Obtiene el último estado devuelto por el orquestador."""
-    return st.session_state.rt_estado
+def _estado() -> AskOut | None:
+    """Obtiene el último estado público confirmado por la API."""
+    return st.session_state["rt_estado"]
+
+
+def _actualizar_estado(resultado: AskOut) -> None:
+    """Conserva el resultado público confirmado por el backend."""
+    st.session_state["rt_estado"] = resultado
+    st.session_state["rt_thread_id"] = resultado.thread_id
+
+
+# =========================================================
+# AUTENTICACIÓN Y ACCESO
+# =========================================================
+
+
+def _continuar_anonimo(cliente: ApiClient) -> None:
+    """Establece una credencial Free para la sesión de navegador."""
+    sesion = st.session_state
+
+    if sesion["rt_modo_acceso"] == "anonimo" and sesion["rt_api_key"]:
+        return
+
+    if sesion["rt_session_token"] is not None:
+        raise ValueError("Debes cerrar primero la sesión autenticada.")
+
+    resultado = cliente.create_anonymous_api_key()
+
+    _limpiar_autenticacion()
+
+    sesion.update({
+        "rt_modo_acceso": "anonimo",
+        "rt_api_key": resultado.api_key,
+        "rt_rol": resultado.role,
+    })
+
+def _acceder_api_key(
+    cliente: ApiClient,
+    api_key: str,
+) -> None:
+    """Autentica una API key original y establece su rol real."""
+    if st.session_state["rt_session_token"] is not None:
+        raise ValueError("Debes cerrar primero la sesión autenticada.")
+
+    secreto = api_key.strip()
+
+    if not secreto or any(caracter.isspace() for caracter in secreto):
+        raise ValueError("La API key no es válida.")
+
+    identidad = cliente.get_api_key_identity(secreto)
+
+    _limpiar_autenticacion()
+
+    st.session_state.update({
+        "rt_modo_acceso": "original",
+        "rt_api_key": secreto,
+        "rt_rol": identidad.role,
+    })
+
+def _registrar_cuenta(
+    cliente: ApiClient,
+    email: str,
+    password: str,
+    confirmacion: str,
+) -> UserOut:
+    """Registra una cuenta sin iniciar automáticamente una sesión."""
+    if password != confirmacion:
+        raise ValueError("Las contraseñas no coinciden.")
+
+    solicitud = RegisterIn(email=email, password=password)
+
+    return cliente.register(solicitud)
+
+def _iniciar_cuenta(
+    cliente: ApiClient,
+    email: str,
+    password: str,
+) -> None:
+    """Autentica al consumidor y establece su identidad local."""
+    if st.session_state["rt_session_token"] is not None:
+        raise ValueError("Ya existe una sesión autenticada.")
+
+    solicitud = LoginIn(email=email, password=password)
+
+    resultado = cliente.login(solicitud)
+
+    _limpiar_autenticacion()
+
+    st.session_state.update({
+        "rt_modo_acceso": "sesion",
+        "rt_session_token": resultado.session_token,
+        "rt_usuario": resultado.user,
+    })
+
+def _actualizar_usuario(cliente: ApiClient) -> UserOut:
+    """Actualiza los datos públicos de la cuenta autenticada."""
+    token = st.session_state["rt_session_token"]
+
+    if token is None:
+        raise ValueError("No existe una sesión autenticada.")
+
+    usuario = cliente.me(token)
+
+    st.session_state["rt_usuario"] = usuario
+
+    return usuario
+
+def _cerrar_sesion(cliente: ApiClient) -> None:
+    """Intenta cerrar la sesión remota y elimina la identidad local."""
+    token = st.session_state["rt_session_token"]
+
+    try:
+        if token is not None:
+            cliente.logout(token)
+
+    finally:
+        _limpiar_autenticacion()
+
+def _cambiar_password(
+    cliente: ApiClient,
+    password_actual: str,
+    password_nueva: str,
+    confirmacion: str,
+) -> None:
+    """Cambia la contraseña y exige una nueva autenticación."""
+    token = st.session_state["rt_session_token"]
+
+    if token is None:
+        raise ValueError("No existe una sesión autenticada.")
+
+    if password_nueva != confirmacion:
+        raise ValueError("Las contraseñas no coinciden.")
+
+    solicitud = PasswordChangeIn(
+        current_password=password_actual,
+        new_password=password_nueva,
+    )
+
+    cliente.update_password(solicitud, token)
+
+    _limpiar_autenticacion()
+
+
+# =========================================================
+# GESTIÓN DE API KEYS
+# =========================================================
+
+
+def _token_cuenta() -> str:
+    """Recupera el token de una cuenta autenticada."""
+    sesion = st.session_state
+    token = sesion["rt_session_token"]
+
+    if sesion["rt_modo_acceso"] != "sesion" or token is None:
+        raise ValueError("No existe una cuenta autenticada.")
+
+    return token
+
+def _clave_seleccionada() -> ApiKeyOut | None:
+    """Recupera los metadatos locales de la clave seleccionada."""
+    sesion = st.session_state
+    api_key_id = sesion["rt_api_key_id"]
+
+    if api_key_id is None:
+        return None
+
+    return next(
+        (
+            clave
+            for clave in sesion["rt_api_keys"]
+            if clave.id == api_key_id
+        ),
+        None,
+    )
+
+def _guardar_claves(claves: list[ApiKeyOut]) -> None:
+    """Actualiza las claves y comprueba la selección vigente."""
+    sesion = st.session_state
+    anterior = _clave_seleccionada()
+
+    sesion["rt_api_keys"] = claves
+
+    if sesion["rt_api_key_id"] is None:
+        return
+
+    actual = _clave_seleccionada()
+
+    if actual is None or actual.deleted_at is not None:
+        _limpiar_contexto()
+
+        sesion["rt_api_key_id"] = None
+        sesion["rt_rol"] = None
+
+        return
+
+    if (
+        anterior is None
+        or anterior.is_active != actual.is_active
+        or anterior.role != actual.role
+    ):
+        _limpiar_contexto()
+
+    sesion["rt_rol"] = actual.role
+
+def _actualizar_claves(
+    cliente: ApiClient,
+) -> list[ApiKeyOut]:
+    """Recupera las API keys propias desde el backend."""
+    token = _token_cuenta()
+    claves = cliente.list_api_keys(token)
+
+    _guardar_claves(claves)
+
+    return claves
+
+def _emitir_clave(
+    cliente: ApiClient,
+    role: ApiKeyRole,
+) -> ApiKeyCreatedOut:
+    """Solicita una credencial y conserva sus metadatos públicos."""
+    token = _token_cuenta()
+
+    solicitud = ApiKeyCreateIn(role=role)
+
+    resultado = cliente.create_user_api_key(
+        solicitud,
+        token,
+    )
+
+    metadatos = ApiKeyOut.model_validate(
+        resultado.model_dump(
+            exclude={"api_key"},
+        )
+    )
+
+    claves = [
+        clave
+        for clave in st.session_state["rt_api_keys"]
+        if clave.id != metadatos.id
+    ]
+
+    claves.append(metadatos)
+
+    _guardar_claves(claves)
+
+    return resultado
+
+def _seleccionar_clave(
+    cliente: ApiClient,
+    api_key_id: UUID,
+) -> None:
+    """Selecciona una credencial propia confirmada por el backend."""
+    token = _token_cuenta()
+
+    clave = cliente.get_api_key(
+        api_key_id,
+        token,
+    )
+
+    sesion = st.session_state
+
+    claves = [
+        existente
+        for existente in sesion["rt_api_keys"]
+        if existente.id != clave.id
+    ]
+
+    claves.append(clave)
+
+    if sesion["rt_api_key_id"] != clave.id:
+        _limpiar_contexto()
+
+        sesion["rt_api_key_id"] = clave.id
+        sesion["rt_api_keys"] = claves
+        sesion["rt_rol"] = clave.role
+
+    else:
+        _guardar_claves(claves)
+
+def _credenciales_asistente() -> dict[str, str | UUID] | None:
+    """Obtiene las credenciales operativas de la identidad activa."""
+    sesion = st.session_state
+    modo = sesion["rt_modo_acceso"]
+
+    if modo in {"anonimo", "original"}:
+        api_key = sesion["rt_api_key"]
+
+        if api_key and sesion["rt_rol"] is not None:
+            return {"api_key": api_key}
+
+    elif modo == "sesion":
+        token = sesion["rt_session_token"]
+        clave = _clave_seleccionada()
+
+        if (
+            token
+            and clave is not None
+            and clave.is_active
+            and clave.deleted_at is None
+        ):
+            return {
+                "session_token": token,
+                "api_key_id": clave.id,
+            }
+
+    return None
 
 
 # =========================================================

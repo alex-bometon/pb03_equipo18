@@ -28,6 +28,7 @@ from api.main import app as aplicacion_real
 from api.rate_limit import crear_limitador
 from api.request_context import AuthContext
 from api.schemas import (
+    ApiKeyOut,
     ActiveStatusIn,
     AdminApiKeyCreateIn,
     ApiKeyCreatedOut,
@@ -4439,3 +4440,214 @@ def test_admin_http_acceso_no_autorizado(
 
         assert respuesta.status_code in (401, 403)
         assert respuesta.json()["code"] == codigo.value
+
+
+
+# =========================================================
+# IDENTIFICACIÓN DE API KEY ORIGINAL
+# =========================================================
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "role",
+    [ApiKeyRole.FREE, ApiKeyRole.USER],
+)
+def test_api_key_identity(
+    cliente_cuenta,
+    clean_db,
+    registered_user,
+    registered_token,
+    role,
+):
+    """Recupera la identidad real de una credencial ordinaria."""
+    aplicacion_real.state.settings = ApiSettings(
+        BCRYPT_ROUNDS=TEST_ROUNDS,
+        USER_TIER_ALLOWED_USER_IDS=frozenset({
+            registered_user.id,
+        }),
+    )
+
+    emision = cliente_cuenta.post(
+        "/api-keys",
+        headers={
+            "Authorization": f"Bearer {registered_token}",
+        },
+        json={"role": role.value},
+    )
+
+    assert emision.status_code == 201
+
+    clave = ApiKeyCreatedOut.model_validate_json(
+        emision.content,
+    )
+
+    respuesta = cliente_cuenta.get(
+        "/auth/api-key",
+        headers={"X-API-Key": clave.api_key},
+    )
+
+    assert respuesta.status_code == 200
+    assert respuesta.headers["Cache-Control"] == "no-store"
+
+    identidad = ApiKeyOut.model_validate_json(
+        respuesta.content,
+    )
+
+    assert identidad.id == clave.id
+    assert identidad.role == role
+    assert identidad.user_id == registered_user.id
+    assert identidad.is_active is True
+    assert identidad.last_used_at is not None
+
+    assert "api_key" not in respuesta.json()
+    assert "key_hash" not in respuesta.json()
+
+    with Session(clean_db) as session:
+        almacenada = db.get_api_key_by_id(session, clave.id)
+
+        assert almacenada.last_used_at == identidad.last_used_at
+
+
+@pytest.mark.integration
+def test_api_key_identity_anonima(cliente_cuenta):
+    """Identifica una credencial Free sin propietario."""
+    emision = cliente_cuenta.post("/api-keys/free")
+
+    assert emision.status_code == 201
+
+    clave = ApiKeyCreatedOut.model_validate_json(
+        emision.content,
+    )
+
+    respuesta = cliente_cuenta.get(
+        "/auth/api-key",
+        headers={"X-API-Key": clave.api_key},
+    )
+
+    assert respuesta.status_code == 200
+
+    identidad = ApiKeyOut.model_validate_json(
+        respuesta.content,
+    )
+
+    assert identidad.id == clave.id
+    assert identidad.role == ApiKeyRole.FREE
+    assert identidad.user_id is None
+
+
+@pytest.mark.integration
+def test_api_key_identity_admin(
+    cliente_cuenta,
+    headers_admin_http,
+    admin_context,
+):
+    """Identifica una credencial administrativa original."""
+    respuesta = cliente_cuenta.get(
+        "/auth/api-key",
+        headers=headers_admin_http,
+    )
+
+    assert respuesta.status_code == 200
+
+    identidad = ApiKeyOut.model_validate_json(
+        respuesta.content,
+    )
+
+    assert identidad.role == ApiKeyRole.ADMIN
+    assert identidad.id == admin_context.api_key_id
+    assert identidad.user_id == admin_context.user_id
+
+    assert "api_key" not in respuesta.json()
+    assert "key_hash" not in respuesta.json()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "headers, codigo",
+    [
+        ({}, "API_KEY_REQUIRED"),
+        (
+            {"X-API-Key": "clave-inexistente"},
+            "INVALID_API_KEY",
+        ),
+    ],
+)
+def test_api_key_identity_no_autenticada(
+    cliente_cuenta,
+    headers,
+    codigo,
+):
+    """Rechaza las credenciales ausentes o incorrectas."""
+    respuesta = cliente_cuenta.get(
+        "/auth/api-key",
+        headers=headers,
+    )
+
+    assert respuesta.status_code == 401
+    assert respuesta.json()["code"] == codigo
+
+
+@pytest.mark.integration
+def test_api_key_identity_inactiva(
+    cliente_cuenta,
+    clean_db,
+):
+    """Impide identificar una credencial desactivada."""
+    emision = cliente_cuenta.post("/api-keys/free")
+
+    assert emision.status_code == 201
+
+    clave = ApiKeyCreatedOut.model_validate_json(
+        emision.content,
+    )
+
+    with Session(clean_db) as session:
+        almacenada = db.get_api_key_by_id(session, clave.id)
+        db.set_api_key_active(almacenada, False)
+        session.commit()
+
+    respuesta = cliente_cuenta.get(
+        "/auth/api-key",
+        headers={"X-API-Key": clave.api_key},
+    )
+
+    assert respuesta.status_code == 403
+    assert respuesta.json()["code"] == "API_KEY_INACTIVE"
+
+
+@pytest.mark.integration
+def test_api_key_identity_sesion(
+    cliente_cuenta,
+    registered_token,
+):
+    """No admite autenticación mediante una sesión ordinaria."""
+    respuesta = cliente_cuenta.get(
+        "/auth/api-key",
+        headers={
+            "Authorization": f"Bearer {registered_token}",
+        },
+    )
+
+    assert respuesta.status_code == 403
+    assert respuesta.json()["code"] == (
+        "INSUFFICIENT_PERMISSIONS"
+    )
+
+
+@pytest.mark.integration
+def test_api_key_identity_credenciales_ambiguas(
+    cliente_cuenta,
+    registered_token,
+):
+    """Rechaza la combinación de modalidades de autenticación."""
+    respuesta = cliente_cuenta.get(
+        "/auth/api-key",
+        headers={
+            "X-API-Key": "clave-ficticia",
+            "Authorization": f"Bearer {registered_token}",
+        },
+    )
+
+    assert respuesta.status_code == 422
+    assert respuesta.json()["code"] == "AMBIGUOUS_CREDENTIALS"
