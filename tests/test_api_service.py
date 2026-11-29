@@ -770,6 +770,7 @@ def test_executor_sin_capacidad_no_consume_cuota(
     ejecutor, admision, limitador = recursos_ejecucion
     thread_id = uuid4()
     tarea = Mock()
+    registro = Mock()
 
     with admision.reservar_capacidad():
         with pytest.raises(ApiError) as error:
@@ -783,11 +784,13 @@ def test_executor_sin_capacidad_no_consume_cuota(
                     recursos,
                     thread_id=thread_id,
                     contexto_cuota=contexto_free,
+                    al_admitir=registro,
                 )
 
         assert error.value.code == ErrorCode.SERVER_BUSY
 
     tarea.assert_not_called()
+    registro.assert_not_called()
 
     reservar_cuota_comercial(limitador, contexto_free)
     reservar_cuota_comercial(limitador, contexto_free)
@@ -804,6 +807,7 @@ def test_executor_fallo_submit_revierte_cuota(
     """Revierte únicamente la cuota de una tarea no admitida."""
     ejecutor, admision, limitador = recursos_ejecucion
     thread_id = uuid4()
+    registro = Mock()
 
     reservar_cuota_comercial(limitador, contexto_free)
 
@@ -824,7 +828,10 @@ def test_executor_fallo_submit_revierte_cuota(
                 recursos,
                 thread_id=thread_id,
                 contexto_cuota=contexto_free,
+                al_admitir=registro,
             )
+
+    registro.assert_not_called()
 
     reservar_cuota_comercial(limitador, contexto_free)
 
@@ -938,6 +945,7 @@ def test_executor_timeout_retiene_recursos(contexto_free):
     thread_id = uuid4()
     iniciado = Event()
     liberar = Event()
+    registro = Mock()
 
     def tarea(presupuesto):
         iniciado.set()
@@ -959,10 +967,13 @@ def test_executor_timeout_retiene_recursos(contexto_free):
                     recursos,
                     thread_id=thread_id,
                     contexto_cuota=contexto_free,
+                    al_admitir=registro,
                 )
 
         assert error.value.code == ErrorCode.AGENT_TIMEOUT
         assert iniciado.is_set()
+
+        registro.assert_called_once_with()
 
         with pytest.raises(ApiError) as error:
             with admision.reservar_hilo(thread_id):
@@ -3108,3 +3119,92 @@ def test_extraer_turno_resuelto_invalido(
         extraer_turno_resuelto(resultado, estado)
 
     assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR
+
+
+@pytest.mark.parametrize("falla", [False, True])
+def test_executor_registra_admision(
+    recursos_ejecucion,
+    contexto_free,
+    falla: bool,
+) -> None:
+    """Registra la admisión antes de comenzar la tarea."""
+    ejecutor, _, _ = recursos_ejecucion
+
+    registro = Mock()
+    secuencia = Mock()
+
+    secuencia.attach_mock(registro, "registrar")
+
+    tarea = Mock(
+        return_value="resultado válido",
+        side_effect=(
+            ApiError(ErrorCode.INTERNAL_SERVER_ERROR)
+            if falla
+            else None
+        ),
+    )
+
+    secuencia.attach_mock(tarea, "ejecutar")
+
+    with ExitStack() as recursos:
+        if falla:
+            with pytest.raises(ApiError) as error:
+                ejecutor.ejecutar(
+                    tarea,
+                    recursos,
+                    thread_id=uuid4(),
+                    contexto_cuota=contexto_free,
+                    al_admitir=registro,
+                )
+
+            assert error.value.code == ErrorCode.INTERNAL_SERVER_ERROR
+
+        else:
+            resultado = ejecutor.ejecutar(
+                tarea,
+                recursos,
+                thread_id=uuid4(),
+                contexto_cuota=contexto_free,
+                al_admitir=registro,
+            )
+
+            assert resultado == "resultado válido"
+
+    registro.assert_called_once_with()
+    tarea.assert_called_once()
+
+    assert [
+        llamada[0]
+        for llamada in secuencia.mock_calls
+    ] == ["registrar", "ejecutar"]
+
+
+def test_executor_fallo_registro_admision(
+    recursos_ejecucion,
+    contexto_free,
+) -> None:
+    """Impide ejecutar el agente si falla el registro autorizado."""
+    ejecutor, _, _ = recursos_ejecucion
+
+    registro = Mock(
+        side_effect=ApiError(ErrorCode.SERVICE_UNAVAILABLE),
+    )
+
+    tarea = Mock()
+
+    with pytest.raises(ApiError) as error:
+        with ExitStack() as recursos:
+            ejecutor.ejecutar(
+                tarea,
+                recursos,
+                thread_id=uuid4(),
+                contexto_cuota=contexto_free,
+                al_admitir=registro,
+            )
+
+    assert error.value.code == ErrorCode.SERVICE_UNAVAILABLE
+
+    registro.assert_called_once_with()
+    tarea.assert_not_called()
+
+

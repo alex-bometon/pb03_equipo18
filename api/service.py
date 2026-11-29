@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from typing import TypeVar
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Event, Lock
 from uuid import UUID
 import logging
 from contextvars import copy_context
@@ -232,6 +232,7 @@ class EjecutorAsistente:
         *,
         thread_id: UUID,
         contexto_cuota: AuthContext | None,
+        al_admitir: Callable[[], None] | None = None,
     ) -> T:
         """Admite una tarea y devuelve su resultado dentro del plazo."""
         recursos.enter_context(self._admision.reservar_capacidad())
@@ -256,9 +257,17 @@ class EjecutorAsistente:
             reloj=self._reloj,
         )
 
+        registro_completado = Event()
+        registro_correcto = False
+
         def ejecutar_tarea() -> T:
-            """Registra la finalización real de la tarea."""
+            """Espera la confirmación y ejecuta la tarea admitida."""
             try:
+                registro_completado.wait()
+
+                if not registro_correcto:
+                    raise ApiError(ErrorCode.INTERNAL_SERVER_ERROR)
+
                 presupuesto.comprobar_vigencia()
 
                 return tarea(presupuesto)
@@ -294,12 +303,21 @@ class EjecutorAsistente:
 
             raise
 
-        registrar_evento(
-            "execution_admitted",
-            thread_id=thread_id,
-        )
-
         try:
+            try:
+                registrar_evento(
+                    "execution_admitted",
+                    thread_id=thread_id,
+                )
+
+                if al_admitir is not None:
+                    al_admitir()
+
+                registro_correcto = True
+
+            finally:
+                registro_completado.set()
+
             terminados, _ = wait(
                 (futuro,),
                 timeout=presupuesto.restante(),
@@ -710,6 +728,7 @@ def ejecutar_consulta_admitida(
     contexto: AuthContext,
     admision: ControlAdmision,
     ejecutor: EjecutorAsistente,
+    al_admitir: Callable[[], None] | None = None,
 ) -> tuple[UUID, T]:
     """Reserva la identidad operativa y admite una consulta costosa."""
     if estado is None:
@@ -725,6 +744,7 @@ def ejecutar_consulta_admitida(
         recursos,
         thread_id=thread_id,
         contexto_cuota=contexto,
+        al_admitir=al_admitir,
     )
 
     return thread_id, resultado
@@ -929,9 +949,13 @@ def ejecutar_consulta_preparada(
     admision: ControlAdmision,
     ejecutor: EjecutorAsistente,
     imagen_adaptada: tuple[bytes, str] | None = None,
+    al_admitir: Callable[[], None] | None = None,
 ) -> tuple[AskOut, EstadoProducto | None]:
     """Resuelve una consulta preparada o admite su ejecución."""
     if respuesta is not None:
+        if al_admitir is not None:
+            al_admitir()
+
         return respuesta, None
 
     _, resultado = ejecutar_consulta_admitida(
@@ -952,6 +976,7 @@ def ejecutar_consulta_preparada(
         contexto=contexto,
         admision=admision,
         ejecutor=ejecutor,
+        al_admitir=al_admitir,
     )
 
     return resultado

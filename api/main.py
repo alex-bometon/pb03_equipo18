@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import ExitStack, asynccontextmanager
 from typing import Annotated
 from uuid import UUID
+from functools import partial
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -50,6 +51,8 @@ from api.dependencies import (
     list_owned_api_keys,
     list_session_threads,
     obtener_origen,
+    registrar_uso_api_key,
+    registrar_uso_en_sesion,
     require_admin,
     require_api_key_context,
     require_roles,
@@ -91,6 +94,7 @@ from api.schemas import (
     AskIn,
     AskOut,
     ConversationOut,
+    HealthOut,
     LoginIn,
     LoginOut,
     MessageOut,
@@ -119,6 +123,7 @@ from src.db import (
 )
 from src.enums import ApiKeyRole
 from src.observability import configurar_logs_externos
+from src.retrieve import comprobar_coleccion
 
 
 @asynccontextmanager
@@ -307,6 +312,18 @@ def ask(
             admision,
             ejecutor,
             recursos,
+            al_admitir=partial(
+                registrar_uso_api_key,
+                engine,
+                request,
+                contexto,
+                store,
+                thread_id=(
+                    UUID(solicitud.thread_id)
+                    if solicitud.thread_id is not None
+                    else None
+                ),
+            ),
         )
 
         request.state.thread_id = resultado.thread_id
@@ -348,6 +365,14 @@ def approve(
             admision,
             ejecutor,
             recursos,
+            al_admitir=partial(
+                registrar_uso_api_key,
+                engine,
+                request,
+                contexto,
+                store,
+                thread_id=UUID(solicitud.thread_id),
+            ),
         )
 
         request.state.thread_id = resultado.thread_id
@@ -445,6 +470,18 @@ async def ask_image(
                 admision,
                 ejecutor,
                 recursos,
+                al_admitir=partial(
+                    registrar_uso_api_key,
+                    engine,
+                    request,
+                    contexto,
+                    store,
+                    thread_id=(
+                        UUID(solicitud.thread_id)
+                        if solicitud.thread_id is not None
+                        else None
+                    ),
+                ),
             )
 
             request.state.thread_id = resultado.thread_id
@@ -504,10 +541,19 @@ SesionSQL = Annotated[Session, Depends(get_session)]
     tags=["Historial"],
 )
 def list_threads(
+    request: Request,
     contexto: ContextoHistorial,
     session: SesionSQL,
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> list[ConversationOut]:
     """Lista las conversaciones autorizadas para la credencial."""
+    registrar_uso_en_sesion(
+        session,
+        request,
+        contexto,
+        store,
+    )
+
     conversaciones = list_authorized_threads(session, contexto)
 
     return [
@@ -523,15 +569,25 @@ def list_threads(
     tags=["Historial"],
 )
 def get_thread(
+    request: Request,
     thread_id: UUID,
     contexto: ContextoHistorial,
     session: SesionSQL,
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> ConversationOut:
     """Recupera una conversación previamente autorizada."""
     conversacion = require_thread_access(
         session,
         contexto,
         thread_id,
+    )
+
+    registrar_uso_en_sesion(
+        session,
+        request,
+        contexto,
+        store,
+        thread_id=thread_id,
     )
 
     return to_conversation_out(conversacion)
@@ -544,15 +600,25 @@ def get_thread(
     tags=["Historial"],
 )
 def get_thread_messages(
+    request: Request,
     thread_id: UUID,
     contexto: ContextoHistorial,
     session: SesionSQL,
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> list[MessageOut]:
     """Recupera los mensajes persistidos de un hilo autorizado."""
     conversacion = require_thread_access(
         session,
         contexto,
         thread_id,
+    )
+
+    registrar_uso_en_sesion(
+        session,
+        request,
+        contexto,
+        store,
+        thread_id=thread_id,
     )
 
     return [
@@ -937,10 +1003,19 @@ ContextoAdmin = Annotated[
     tags=["Administración"],
 )
 def admin_list_users(
+    request: Request,
     contexto: ContextoAdmin,
     engine: Annotated[Engine, Depends(get_engine)],
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> list[UserOut]:
     """Lista todas las cuentas registradas."""
+    registrar_uso_api_key(
+        engine,
+        request,
+        contexto,
+        store,
+    )
+
     return list_admin_users(engine, contexto)
 
 
@@ -951,11 +1026,20 @@ def admin_list_users(
     tags=["Administración"],
 )
 def admin_get_user(
+    request: Request,
     user_id: UUID,
     contexto: ContextoAdmin,
     engine: Annotated[Engine, Depends(get_engine)],
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> UserOut:
     """Recupera una cuenta mediante acceso administrativo."""
+    registrar_uso_api_key(
+        engine,
+        request,
+        contexto,
+        store,
+    )
+
     return get_admin_user(engine, contexto, user_id)
 
 
@@ -966,6 +1050,7 @@ def admin_get_user(
     tags=["Administración"],
 )
 def admin_update_user(
+    request: Request,
     user_id: UUID,
     solicitud: ActiveStatusIn,
     contexto: ContextoAdmin,
@@ -974,6 +1059,13 @@ def admin_update_user(
     settings: Annotated[ApiSettings, Depends(get_settings)],
 ) -> UserOut:
     """Modifica el estado de una cuenta registrada."""
+    registrar_uso_api_key(
+        engine,
+        request,
+        contexto,
+        store,
+    )
+
     return update_user_status(
         engine,
         store,
@@ -991,6 +1083,7 @@ def admin_update_user(
     tags=["Administración"],
 )
 def admin_delete_user(
+    request: Request,
     user_id: UUID,
     contexto: ContextoAdmin,
     engine: Annotated[Engine, Depends(get_engine)],
@@ -998,6 +1091,13 @@ def admin_delete_user(
     settings: Annotated[ApiSettings, Depends(get_settings)],
 ) -> Response:
     """Elimina lógicamente una cuenta registrada."""
+    registrar_uso_api_key(
+        engine,
+        request,
+        contexto,
+        store,
+    )
+
     delete_user_account(
         engine,
         store,
@@ -1016,10 +1116,19 @@ def admin_delete_user(
     tags=["Administración"],
 )
 def admin_list_api_keys(
+    request: Request,
     contexto: ContextoAdmin,
     engine: Annotated[Engine, Depends(get_engine)],
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> list[ApiKeyOut]:
     """Lista todas las credenciales persistidas."""
+    registrar_uso_api_key(
+        engine,
+        request,
+        contexto,
+        store,
+    )
+
     return list_admin_api_keys(engine, contexto)
 
 
@@ -1030,11 +1139,20 @@ def admin_list_api_keys(
     tags=["Administración"],
 )
 def admin_get_api_key(
+    request: Request,
     api_key_id: UUID,
     contexto: ContextoAdmin,
     engine: Annotated[Engine, Depends(get_engine)],
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> ApiKeyOut:
     """Recupera los metadatos de cualquier credencial."""
+    registrar_uso_api_key(
+        engine,
+        request,
+        contexto,
+        store,
+    )
+
     return get_admin_api_key(
         engine,
         contexto,
@@ -1057,6 +1175,7 @@ def admin_create_api_key(
     engine: Annotated[Engine, Depends(get_engine)],
     settings: Annotated[ApiSettings, Depends(get_settings)],
     limitador: LimitadorHTTP,
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> ApiKeyCreatedOut:
     """Emite una clave mediante autorización administrativa."""
     if solicitud.user_id is None:
@@ -1070,6 +1189,13 @@ def admin_create_api_key(
             limitador,
             solicitud.user_id,
         )
+
+    registrar_uso_api_key(
+        engine,
+        request,
+        contexto,
+        store,
+    )
 
     resultado = issue_admin_api_key(
         engine,
@@ -1090,13 +1216,22 @@ def admin_create_api_key(
     tags=["Administración"],
 )
 def admin_update_api_key(
+    request: Request,
     api_key_id: UUID,
     solicitud: ActiveStatusIn,
     contexto: ContextoAdmin,
     engine: Annotated[Engine, Depends(get_engine)],
     settings: Annotated[ApiSettings, Depends(get_settings)],
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> ApiKeyOut:
     """Modifica el estado de una credencial administrada."""
+    registrar_uso_api_key(
+        engine,
+        request,
+        contexto,
+        store,
+    )
+
     return update_api_key_status(
         engine,
         contexto,
@@ -1113,12 +1248,21 @@ def admin_update_api_key(
     tags=["Administración"],
 )
 def admin_delete_api_key(
+    request: Request,
     api_key_id: UUID,
     contexto: ContextoAdmin,
     engine: Annotated[Engine, Depends(get_engine)],
     settings: Annotated[ApiSettings, Depends(get_settings)],
+    store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> Response:
     """Elimina lógicamente una credencial administrada."""
+    registrar_uso_api_key(
+        engine,
+        request,
+        contexto,
+        store,
+    )
+
     delete_api_key_credential(
         engine,
         contexto,
@@ -1129,3 +1273,37 @@ def admin_delete_api_key(
     return Response(status_code=204)
 
 
+# =========================================================
+# DISPONIBILIDAD DEL BACKEND
+# =========================================================
+
+
+@app.get(
+    "/health",
+    response_model=HealthOut,
+    responses=build_error_responses(
+        ErrorCode.SERVICE_NOT_CONFIGURED,
+        ErrorCode.SERVICE_UNAVAILABLE,
+        ErrorCode.INTERNAL_SERVER_ERROR,
+    ),
+    tags=["Sistema"],
+)
+def health(
+    settings: Annotated[ApiSettings, Depends(get_settings)],
+    engine: Annotated[Engine, Depends(get_engine)],
+) -> HealthOut:
+    """Comprueba los recursos imprescindibles del backend."""
+    if settings.missing_required_settings():
+        raise ApiError(ErrorCode.SERVICE_NOT_CONFIGURED)
+
+    try:
+        check_database(engine)
+        comprobar_coleccion()
+
+    except Exception:
+        raise ApiError(ErrorCode.SERVICE_UNAVAILABLE) from None
+
+    return HealthOut(
+        status="ok",
+        storage="postgres",
+    )

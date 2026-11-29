@@ -2241,6 +2241,17 @@ def test_integracion_http_asistente(
 
         assert respuesta.status_code == 200, respuesta.text
 
+        with Session(clean_db) as session:
+            clave = db.get_api_key_by_id(
+                session,
+                contexto_consulta.api_key_id,
+            )
+
+            assert clave is not None
+            assert clave.last_used_at is not None
+
+            primer_uso = clave.last_used_at
+
         resultado = AskOut.model_validate(respuesta.json())
 
         assert respuesta.headers.get("X-Request-ID")
@@ -2280,6 +2291,15 @@ def test_integracion_http_asistente(
             )
 
             assert respuesta.status_code == 200, respuesta.text
+
+            with Session(clean_db) as session:
+                clave = db.get_api_key_by_id(
+                    session,
+                    contexto_consulta.api_key_id,
+                )
+
+                assert clave is not None
+                assert clave.last_used_at > primer_uso
 
             resultado = AskOut.model_validate(respuesta.json())
 

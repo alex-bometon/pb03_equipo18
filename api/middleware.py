@@ -14,13 +14,10 @@ from starlette.datastructures import MutableHeaders
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from api.config import IMAGE_MULTIPART_OVERHEAD_BYTES
+from api.config import ApiSettings, IMAGE_MULTIPART_OVERHEAD_BYTES
 from api.errors import ApiError
 from api.error_catalog import ErrorCode
-from api.exception_handlers import (
-    handle_api_error,
-    handle_unexpected_error,
-)
+from api.exception_handlers import handle_api_error, handle_unexpected_error
 from api.request_context import REQUEST_ID_HEADER, get_request_id
 from src.observability import (
     EVENT_LOGGER,
@@ -280,7 +277,16 @@ class RequestMiddleware:
                 await response(inner_scope, inner_receive, inner_send)
 
         try:
-            settings = request.app.state.settings
+            settings = getattr(request.app.state, "settings", None)
+
+            if not isinstance(settings, ApiSettings):
+                response = await handle_api_error(
+                    request,
+                    ApiError(ErrorCode.SERVICE_NOT_CONFIGURED),
+                )
+
+                await response(scope, receive, send_with_context)
+                return
 
             cors = CORSMiddleware(
                 safe_app,

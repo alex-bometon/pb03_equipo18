@@ -630,7 +630,7 @@ def autorizacion_final(
     store: SessionStore,
     *,
     thread_id: UUID | None,
-) -> Iterator[None]:
+) -> Iterator[ApiKey]:
     """Revalida la autorización y protege la operación definitiva."""
     _check_roles(
         contexto,
@@ -713,7 +713,50 @@ def autorizacion_final(
             if registro.user_id != contexto.user_id:
                 raise ApiError(ErrorCode.INVALID_SESSION)
 
-        yield
+        yield api_key
+
+
+def registrar_uso_en_sesion(
+    session: Session,
+    request: Request,
+    contexto: AuthContext,
+    store: SessionStore,
+    *,
+    thread_id: UUID | None = None,
+) -> None:
+    """Confirma el último uso de una credencial autorizada."""
+    with autorizacion_final(
+        session,
+        request,
+        contexto,
+        store,
+        thread_id=thread_id,
+    ) as api_key:
+        db.update_api_key_last_used(api_key)
+        session.commit()
+
+
+def registrar_uso_api_key(
+    engine: Engine,
+    request: Request,
+    contexto: AuthContext,
+    store: SessionStore,
+    *,
+    thread_id: UUID | None = None,
+) -> None:
+    """Registra el uso en una transacción SQL independiente."""
+    try:
+        with Session(engine) as session:
+            registrar_uso_en_sesion(
+                session,
+                request,
+                contexto,
+                store,
+                thread_id=thread_id,
+            )
+
+    except SQLAlchemyError as exc:
+        raise translate_db_error(exc) from None
 
 
 def reservar_hilo_autorizado(
@@ -922,6 +965,8 @@ def coordinar_consulta_textual(
     admision: ControlAdmision,
     ejecutor: EjecutorAsistente,
     recursos: ExitStack,
+    *,
+    al_admitir: Callable[[], None] | None = None,
 ) -> tuple[AskOut, EstadoProducto | None]:
     """Coordina la preparación y ejecución de una consulta textual."""
     pregunta, estado, respuesta = preparar_consulta(
@@ -942,6 +987,7 @@ def coordinar_consulta_textual(
         respuesta=respuesta,
         admision=admision,
         ejecutor=ejecutor,
+        al_admitir=al_admitir,
     )
 
 
@@ -954,6 +1000,8 @@ async def coordinar_consulta_multimodal(
     admision: ControlAdmision,
     ejecutor: EjecutorAsistente,
     recursos: ExitStack,
+    *,
+    al_admitir: Callable[[], None] | None = None,
 ) -> tuple[AskOut, EstadoProducto | None]:
     """Coordina la preparación y ejecución de una consulta visual."""
     pregunta, estado, respuesta, imagen_adaptada = (
@@ -980,6 +1028,7 @@ async def coordinar_consulta_multimodal(
         admision=admision,
         ejecutor=ejecutor,
         imagen_adaptada=imagen_adaptada,
+        al_admitir=al_admitir,
     )
 
 
@@ -990,6 +1039,8 @@ def coordinar_decision_hitl(
     admision: ControlAdmision,
     ejecutor: EjecutorAsistente,
     recursos: ExitStack,
+    *,
+    al_admitir: Callable[[], None] | None = None,
 ) -> tuple[AskOut, EstadoProducto]:
     """Coordina una decisión humana sobre una propuesta pendiente."""
     thread_id = UUID(solicitud.thread_id)
@@ -1018,6 +1069,7 @@ def coordinar_decision_hitl(
         recursos,
         thread_id=thread_id,
         contexto_cuota=None,
+        al_admitir=al_admitir,
     )
 
 

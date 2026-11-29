@@ -27,6 +27,7 @@ def mock_db(monkeypatch):
         ADMIN_EMAIL="admin-ficticio@example.com",
         ADMIN_PASSWORD=generate_secret(),
         API_KEY=generate_secret(),
+        GEMINI_API_KEY="gemini-key-ficticia-de-prueba",
     )
 
     engine = Mock(spec=Engine)
@@ -470,3 +471,144 @@ def test_executor_shutdown(mock_db, monkeypatch):
         "cerrar_executor",
         "dispose_engine",
     ]
+
+
+# =========================================================
+# HEALTH CHECK
+# =========================================================
+
+
+def test_health_disponible(
+    client: TestClient,
+    mock_db: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Comprueba la disponibilidad sin utilizar credenciales."""
+    comprobar_chroma = Mock()
+
+    monkeypatch.setattr(
+        api_main,
+        "comprobar_coleccion",
+        comprobar_chroma,
+    )
+
+    mock_db["checker"].reset_mock()
+
+    respuesta = client.get("/health")
+
+    assert respuesta.status_code == 200
+
+    assert respuesta.json() == {
+        "status": "ok",
+        "storage": "postgres",
+    }
+
+    assert respuesta.headers.get(REQUEST_ID_HEADER)
+
+    mock_db["checker"].assert_called_once_with(
+        mock_db["engine"],
+    )
+
+    comprobar_chroma.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "recurso",
+    ["postgres", "chroma"],
+)
+def test_health_dependencia_no_disponible(
+    client: TestClient,
+    mock_db: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    recurso: str,
+) -> None:
+    """Devuelve 503 cuando falla una dependencia imprescindible."""
+    fallo = RuntimeError("detalle-interno-ficticio")
+
+    comprobar_chroma = Mock()
+
+    monkeypatch.setattr(
+        api_main,
+        "comprobar_coleccion",
+        comprobar_chroma,
+    )
+
+    if recurso == "postgres":
+        mock_db["checker"].side_effect = fallo
+    else:
+        comprobar_chroma.side_effect = fallo
+
+    respuesta = client.get("/health")
+
+    assert respuesta.status_code == 503
+    assert respuesta.json()["code"] == "SERVICE_UNAVAILABLE"
+    assert "detalle-interno-ficticio" not in respuesta.text
+
+    if recurso == "postgres":
+        comprobar_chroma.assert_not_called()
+
+
+def test_health_configuracion_incompleta(
+    client: TestClient,
+    mock_db: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rechaza un backend sin toda la configuración necesaria."""
+    configuracion = mock_db["settings"]
+
+    comprobar_chroma = Mock()
+
+    monkeypatch.setattr(
+        api_main,
+        "comprobar_coleccion",
+        comprobar_chroma,
+    )
+
+    mock_db["checker"].reset_mock()
+
+    client.app.state.settings = configuracion.model_copy(
+        update={"GEMINI_API_KEY": None},
+    )
+
+    try:
+        respuesta = client.get("/health")
+
+        assert respuesta.status_code == 503
+        assert respuesta.json()["code"] == "SERVICE_NOT_CONFIGURED"
+
+        mock_db["checker"].assert_not_called()
+        comprobar_chroma.assert_not_called()
+
+    finally:
+        client.app.state.settings = configuracion
+
+
+def test_health_no_consume_cuota(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Excluye el health check de los límites de consumo."""
+    monkeypatch.setattr(
+        api_main,
+        "comprobar_coleccion",
+        Mock(),
+    )
+
+    consumo = Mock(
+        side_effect=AssertionError(
+            "El health check no debe consumir cuota.",
+        ),
+    )
+
+    monkeypatch.setattr(
+        client.app.state.rate_limiter,
+        "consumir",
+        consumo,
+    )
+
+    for _ in range(3):
+        respuesta = client.get("/health")
+
+        assert respuesta.status_code == 200
+
+    consumo.assert_not_called()
