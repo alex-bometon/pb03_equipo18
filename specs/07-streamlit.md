@@ -118,6 +118,10 @@ No se combinarán credenciales originales con autenticación mediante sesión.
 
 Las operaciones administrativas requerirán la API key Admin original. Una sesión ordinaria no concederá privilegios administrativos.
 
+Las API keys originales introducidas por el consumidor se identificarán mediante GET /auth/api-key.
+
+El rol utilizado para configurar las funcionalidades visibles procederá exclusivamente de la respuesta válida del backend. No se deducirá del secreto original ni de valores introducidos por el consumidor.
+
 ## 4. Estado de sesión
 
 ### 4.1. Responsabilidad
