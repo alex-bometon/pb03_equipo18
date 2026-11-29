@@ -540,7 +540,7 @@ Las principales líneas de evolución serían la persistencia de checkpoints, la
 - [Fase 09 — Streamlit](evidencias/fase-09-streamlit.md).
 - [Fase 10 — Docker](evidencias/fase-10-docker.md).
 - [Fase 11 — Render](evidencias/fase-11-render.md).
-- [Fase 12 — Validación final](evidencias/fase-12-validacion-final.md).
+- [Fase 12 — Validación final](evidencias/fase-12-validacion.md).
 
 ## Acceso al servicio
 

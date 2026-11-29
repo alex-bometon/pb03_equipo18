@@ -400,7 +400,7 @@ El backend dispone de 29 operaciones HTTP tras incorporar GET /auth/api-key.
 
 **Limitaciones:** no se ha ejecutado un rollback real ni una prueba de carga completa.
 
-**Evidencias:** [Fase 12 — Validación final](../entregables/evidencias/fase-12-validacion-final.md).
+**Evidencias:** [Fase 12 — Validación final](../entregables/evidencias/fase-12-validacion.md).
 
 ## 4. Dependencias y camino crítico
 
