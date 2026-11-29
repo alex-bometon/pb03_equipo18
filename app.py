@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from io import BytesIO
-from math import isfinite
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -50,7 +49,6 @@ from api.schemas import (
     UserOut,
 )
 from src.agent import aprobar_plan
-from src.state import EstadoProducto, crear_estado_producto
 from src.enums import ApiKeyRole
 
 
@@ -1314,159 +1312,206 @@ def _resolver_hitl(aprobado: bool) -> None:
 # =========================================================
 
 
+
 def _mostrar_fuentes(fuentes: list[dict[str, Any]]) -> None:
-    """Presenta referencias documentales verificables del RAG."""
+    """Presenta las referencias documentales devueltas por la API."""
     with st.expander(f"Fuentes documentales ({len(fuentes)})"):
         if not fuentes:
             st.caption("Esta respuesta no contiene citas documentales RAG.")
             return
-        for indice, fuente in enumerate(fuentes, start=1):
-            identificador = fuente.get("chunk_id") or str(indice)
-            nombre = fuente.get("source") or "Fuente sin nombre"
-            st.markdown(f"**[{identificador}] {nombre}**")
-            if fuente.get("path"):
-                st.caption(f"Ruta: {fuente['path']}")
+
+        for fuente in fuentes:
+            st.text(f"[{fuente['chunk_id']}] {fuente['source']}")
+
+            if fuente["rol"] is not None:
+                st.caption(f"Especialista: {fuente['rol']}")
+
+            if fuente["url"] is not None:
+                st.link_button("Consultar fuente", fuente["url"])
 
 
-def _mostrar_geografia(resultados: list[dict[str, Any]]) -> None:
-    """Presenta tabla, horarios documentados y mapa de la tool."""
+
+
+def _mostrar_geografia(
+    resultados: list[dict[str, Any]],
+) -> None:
+    """Representa los resultados geográficos públicos de la API."""
     for indice, resultado in enumerate(resultados, start=1):
-        puntos = resultado.get("puntos") or []
-        procedencia = resultado.get("fuente", "desconocida")
-        cantidad = resultado.get("total_encontrados", len(puntos))
+        puntos = resultado["puntos"]
+        procedencia = resultado["fuente"]
+        cantidad = resultado["total_encontrados"]
+
         with st.expander(
             f"Puntos limpios · búsqueda {indice} "
-            f"({procedencia}; {cantidad} coincidencias)",
+            f"({cantidad} coincidencias)",
             expanded=False,
         ):
+            st.caption(
+                f"Tipo solicitado: {resultado['tipo_solicitado']} · "
+                f"Radio: {resultado['radio_metros']} m"
+            )
+
             if procedencia == "corpus_local":
                 st.warning(
                     "Resultados del corpus local, potencialmente "
-                    "desactualizados. No son una consulta en tiempo real."
+                    "desactualizados. No corresponden a una "
+                    "consulta en tiempo real."
                 )
+
             else:
-                st.caption(
-                    "Procedencia geográfica declarada por la herramienta: "
-                    f"{procedencia}. Distancias en línea recta."
-                )
-            if resultado.get("aviso"):
-                st.info(str(resultado["aviso"]))
+                st.caption("Procedencia: servicio geográfico municipal.")
+
+            if resultado["aviso"]:
+                st.info(resultado["aviso"])
+
             if not puntos:
-                st.write("No se encontraron registros en el radio consultado.")
+                st.info(
+                    "No se encontraron puntos limpios "
+                    "en el radio consultado."
+                )
                 continue
 
-            filas = []
-            mapa = []
-            for punto in puntos:
-                if not isinstance(punto, dict):
-                    continue
-                filas.append({
-                    "Tipo": punto.get("tipo") or "—",
-                    "Dirección": punto.get("direccion") or "—",
-                    "Distancia (m)": punto.get("distancia_metros"),
-                    "Día": punto.get("dia_semana") or "—",
-                    "Apertura": punto.get("horario_apertura") or "—",
-                    "Cierre": punto.get("horario_cierre") or "—",
-                    "Turno": punto.get("turno") or "—",
-                })
-                lat = punto.get("latitud")
-                lon = punto.get("longitud")
-                if (
-                    isinstance(lat, (int, float))
-                    and isinstance(lon, (int, float))
-                    and isfinite(lat)
-                    and isfinite(lon)
-                ):
-                    mapa.append({"lat": lat, "lon": lon})
-
-            if filas:
-                st.dataframe(
-                    pd.DataFrame(filas),
-                    hide_index=True,
-                    use_container_width=True,
-                )
             st.caption(
-                "Horarios según el registro disponible; no equivalen "
-                "a una confirmación de apertura actual."
+                f"Mostrando {len(puntos)} de {cantidad} registros. "
+                "Distancias en línea recta."
             )
-            if mapa and st.session_state.rt_mostrar_mapa:
-                st.map(pd.DataFrame(mapa))
+
+            filas = [
+                {
+                    "Tipo": punto["tipo"],
+                    "Dirección": punto["direccion"],
+                    "Distrito": punto["distrito"] or "—",
+                    "Distancia (m)": punto["distancia_metros"],
+                    "Día": punto["dia_semana"] or "—",
+                    "Apertura": punto["horario_apertura"] or "—",
+                    "Cierre": punto["horario_cierre"] or "—",
+                    "Turno": punto["turno"] or "—",
+                }
+                for punto in puntos
+            ]
+
+            st.dataframe(
+                pd.DataFrame(filas),
+                hide_index=True,
+                use_container_width=True,
+            )
+
+            st.caption(
+                "Los horarios publicados no garantizan "
+                "la apertura actual de las instalaciones."
+            )
+
+            if st.session_state["rt_mostrar_mapa"]:
+                coordenadas = [
+                    {
+                        "lat": punto["latitud"],
+                        "lon": punto["longitud"],
+                    }
+                    for punto in puntos
+                ]
+
+                st.map(pd.DataFrame(coordenadas))
+
+            st.caption(
+                "La tabla y el mapa representan resultados "
+                "de proximidad, no necesariamente todas las "
+                "recomendaciones de la respuesta."
+            )
 
 
-def _mostrar_historial() -> None:
-    """Dibuja las consultas y sus instantáneas, sin reejecutar tools."""
-    for registro in st.session_state.rt_mensajes:
+
+
+def _mostrar_chat() -> None:
+    """Representa las interacciones visibles de la sesión activa."""
+    for registro in st.session_state["rt_mensajes"]:
         rol = registro["rol"]
-        with st.chat_message(
-            rol,
-            avatar="♻️" if rol == "assistant" else "👤",
-        ):
-            st.markdown(registro["texto"])
+
+        with st.chat_message(rol, avatar="♻️" if rol == "assistant" else "👤"):
+            st.markdown(registro["texto"], unsafe_allow_html=False)
+
             if rol == "user":
                 if registro.get("imagen"):
                     st.caption(f"Imagen adjunta: {registro['imagen']}")
+
                 continue
 
-            if registro.get("error"):
-                st.error(registro["error"])
-            if registro.get("evidencia"):
-                abstencion = "sí" if registro.get("abstencion") else "no"
+            if registro["evidencia"]:
+                abstencion = "sí" if registro["abstencion"] else "no"
+
                 st.caption(
                     f"Evidencia: {registro['evidencia']} · "
                     f"Abstención: {abstencion}"
                 )
-            if registro.get("motivo"):
+
+            if registro["motivo"]:
                 st.caption(f"Motivo: {registro['motivo']}")
-            if registro.get("limitaciones"):
+
+            if registro["limitaciones"]:
                 with st.expander("Limitaciones de la respuesta"):
                     for limitacion in registro["limitaciones"]:
                         st.write(f"• {limitacion}")
-            if registro.get("plan"):
-                st.markdown("**Plan sujeto a revisión humana**")
-                for numero, paso in enumerate(registro["plan"], 1):
-                    st.write(f"{numero}. {paso}")
-            decision = registro.get("decision")
-            if decision == "aprobado":
-                st.success("Plan aprobado; hilo finalizado.")
-            elif decision == "rechazado":
-                st.warning("Plan rechazado; el hilo admite otra consulta.")
 
-            _mostrar_fuentes(registro.get("fuentes") or [])
-            if registro.get("geografia"):
+            if registro["plan"]:
+                st.markdown("**Plan sujeto a revisión humana**")
+
+                for numero, paso in enumerate(registro["plan"], start=1):
+                    st.write(f"{numero}. {paso}")
+
+            decision = registro["decision"]
+
+            if decision == "aprobado":
+                st.success("Plan aprobado; conversación finalizada.")
+
+            elif decision == "rechazado":
+                st.warning("Plan rechazado.")
+
+            elif registro["approval_id"] is not None:
+                st.caption("Propuesta sujeta a decisión humana.")
+
+            if registro["fuentes"]:
+                _mostrar_fuentes(registro["fuentes"])
+
+            if registro["geografia"]:
                 _mostrar_geografia(registro["geografia"])
 
 
-def _mostrar_diagnostico(estado: EstadoProducto) -> None:
-    """Visualiza el estado y la traza ya producidos por el backend."""
-    if not st.session_state.rt_mostrar_debug:
+def _mostrar_diagnostico(estado: AskOut | None) -> None:
+    """Representa exclusivamente el estado público del asistente."""
+    sesion = st.session_state
+
+    if not sesion["rt_mostrar_debug"]:
         return
 
-    with st.expander("Diagnóstico técnico · LangGraph", expanded=False):
-        st.markdown("**Estado del turno**")
+    with st.expander("Diagnóstico técnico", expanded=False):
+        st.markdown("**Estado operativo local**")
+
         st.json({
-            "thread_id": estado["thread_id"],
-            "turnos_consumidos": estado["turnos_consumidos"],
-            "max_turns": estado["max_turns"],
-            "max_steps": estado["max_steps"],
-            "tool_calls_turno": estado["tool_calls_turno"],
-            "necesita_residuos": estado["necesita_residuos"],
-            "necesita_puntos": estado["necesita_puntos"],
-            "residuos_completado": estado["residuos_completado"],
-            "puntos_completado": estado["puntos_completado"],
-            "estado_evidencia": estado["estado_evidencia"],
-            "abstencion": estado["abstencion"],
-            "pendiente_hitl": estado["pendiente_hitl"],
-            "plan_aprobado": estado["plan_aprobado"],
-            "done": estado["done"],
-            "error": estado["error"],
+            "thread_id": sesion["rt_thread_id"],
+            "hilo_disponible": sesion["rt_hilo_disponible"],
+            "peticion_en_curso": sesion["rt_peticion_en_curso"],
         })
-        st.markdown("**Log del grafo**")
-        st.json(estado.get("log") or [])
-        st.markdown("**Traza de herramientas**")
-        st.json(estado.get("traza_tools") or [])
+
+        if estado is None:
+            st.caption("Todavía no existe una respuesta confirmada.")
+            return
+
+        st.markdown("**Última respuesta pública**")
+
+        st.json({
+            "thread_id": estado.thread_id,
+            "turnos_consumidos": estado.turnos_consumidos,
+            "estado_evidencia": estado.estado_evidencia,
+            "abstencion": estado.abstencion,
+            "pendiente_hitl": estado.pendiente_hitl,
+            "plan_aprobado": estado.plan_aprobado,
+            "done": estado.done,
+            "fuentes": len(estado.fuentes),
+            "busquedas_geograficas": len(estado.geografia),
+        })
+
         st.caption(
-            "La traza muestra qué se ejecutó. No equivale "
-            "a una auditoría de todas las llamadas internas al SDK."
+            "El diagnóstico representa el contrato público "
+            "del servicio, no las trazas internas de LangGraph."
         )
 
 

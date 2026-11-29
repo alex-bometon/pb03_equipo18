@@ -2,7 +2,7 @@
 
 import pytest
 from datetime import datetime, timezone
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from uuid import UUID
 
 import app
@@ -22,6 +22,9 @@ from api.schemas import (
     AskIn,
     AskOut,
     UbicacionIn,
+    FuenteOut,
+    GeografiaOut,
+    PuntoLimpioOut,
 )
 from api_client import ApiClient, ErrorTransporte
 from config import MAX_TURNS_DEFAULT
@@ -1595,3 +1598,279 @@ def test_consulta_aprobacion_inesperada(
 
     assert cuenta_anonima["rt_hilo_disponible"] is False
     assert cuenta_anonima["rt_mensajes"] == []
+
+
+
+# =========================================================
+# VISUALIZACIÓN DE RESULTADOS
+# =========================================================
+
+
+@pytest.fixture
+def interfaz(monkeypatch):
+    """Simula los componentes visuales de Streamlit."""
+    componentes = {}
+
+    nombres = (
+        "expander",
+        "chat_message",
+        "text",
+        "caption",
+        "link_button",
+        "info",
+        "warning",
+        "success",
+        "dataframe",
+        "map",
+        "markdown",
+        "write",
+        "json",
+    )
+
+    for nombre in nombres:
+        componente = MagicMock()
+
+        monkeypatch.setattr(
+            app.st,
+            nombre,
+            componente,
+        )
+
+        componentes[nombre] = componente
+
+    return componentes
+
+
+
+@pytest.mark.parametrize("con_url", [True, False])
+def test_mostrar_fuentes(interfaz, con_url):
+    fuente = FuenteOut(
+        chunk_id="chunk-001",
+        source="Documento municipal",
+        url=(
+            "https://www.madrid.es/"
+            if con_url
+            else None
+        ),
+        rol="residuos",
+    )
+
+    app._mostrar_fuentes([
+        fuente.model_dump(mode="json"),
+    ])
+
+    interfaz["text"].assert_called_once_with(
+        "[chunk-001] Documento municipal",
+    )
+
+    if con_url:
+        interfaz["link_button"].assert_called_once_with(
+            "Consultar fuente",
+            "https://www.madrid.es/",
+        )
+
+    else:
+        interfaz["link_button"].assert_not_called()
+
+
+def test_mostrar_fuentes_vacias(interfaz):
+    app._mostrar_fuentes([])
+
+    interfaz["caption"].assert_called_once()
+    interfaz["link_button"].assert_not_called()
+
+
+
+@pytest.fixture
+def resultado_geografico():
+    """Representa una búsqueda geográfica válida."""
+    punto = PuntoLimpioOut(
+        tipo="proximidad",
+        direccion="Dirección ficticia",
+        distrito="Centro",
+        latitud=40.4168,
+        longitud=-3.7038,
+        distancia_metros=230.0,
+    )
+
+    return GeografiaOut(
+        fuente="api",
+        tipo_solicitado="proximidad",
+        radio_metros=1500,
+        total_encontrados=1,
+        puntos=[punto],
+    )
+
+
+@pytest.mark.parametrize("mostrar_mapa", [True, False])
+def test_mostrar_geografia(
+    sesion,
+    interfaz,
+    resultado_geografico,
+    mostrar_mapa,
+):
+    sesion["rt_mostrar_mapa"] = mostrar_mapa
+
+    app._mostrar_geografia([
+        resultado_geografico.model_dump(mode="json"),
+    ])
+
+    interfaz["dataframe"].assert_called_once()
+
+    tabla = interfaz["dataframe"].call_args.args[0]
+
+    assert tabla.iloc[0]["Dirección"] == "Dirección ficticia"
+    assert tabla.iloc[0]["Distrito"] == "Centro"
+    assert tabla.iloc[0]["Distancia (m)"] == 230.0
+
+    if mostrar_mapa:
+        interfaz["map"].assert_called_once()
+
+        mapa = interfaz["map"].call_args.args[0]
+
+        assert mapa.iloc[0]["lat"] == 40.4168
+        assert mapa.iloc[0]["lon"] == -3.7038
+
+    else:
+        interfaz["map"].assert_not_called()
+
+
+def test_mostrar_geografia_sin_coincidencias(
+    interfaz,
+):
+    resultado = GeografiaOut(
+        fuente="api",
+        tipo_solicitado="todos",
+        radio_metros=1500,
+        total_encontrados=0,
+        puntos=[],
+    )
+
+    app._mostrar_geografia([
+        resultado.model_dump(mode="json"),
+    ])
+
+    interfaz["info"].assert_called_once()
+    interfaz["dataframe"].assert_not_called()
+    interfaz["map"].assert_not_called()
+
+
+def test_mostrar_geografia_respaldo_local(
+    sesion,
+    interfaz,
+    resultado_geografico,
+):
+    resultado = resultado_geografico.model_copy(
+        update={
+            "fuente": "corpus_local",
+            "aviso": "Resultados del respaldo documental.",
+        }
+    )
+
+    app._mostrar_geografia([
+        resultado.model_dump(mode="json"),
+    ])
+
+    interfaz["warning"].assert_called_once()
+
+    interfaz["info"].assert_called_once_with(
+        "Resultados del respaldo documental.",
+    )
+
+    interfaz["dataframe"].assert_called_once()
+
+
+
+def test_mostrar_chat(
+    sesion,
+    interfaz,
+    propuesta,
+):
+    sesion["rt_mensajes"].append({
+        "rol": "user",
+        "texto": "¿Dónde tiro las pilas?",
+        "imagen": None,
+    })
+
+    app._registrar_respuesta(propuesta)
+    app._mostrar_chat()
+
+    assert interfaz["chat_message"].call_count == 2
+
+    interfaz["markdown"].assert_any_call(
+        propuesta.respuesta,
+        unsafe_allow_html=False,
+    )
+
+    interfaz["write"].assert_any_call(
+        f"1. {propuesta.plan[0]}"
+    )
+
+
+@pytest.mark.parametrize(
+    "decision, componente",
+    [
+        ("aprobado", "success"),
+        ("rechazado", "warning"),
+    ],
+)
+def test_mostrar_decision_chat(
+    sesion,
+    interfaz,
+    propuesta,
+    decision,
+    componente,
+):
+    app._registrar_respuesta(propuesta)
+
+    sesion["rt_mensajes"][0]["decision"] = decision
+
+    app._mostrar_chat()
+
+    interfaz[componente].assert_called_once()
+
+
+
+def test_diagnostico_desactivado(
+    sesion,
+    interfaz,
+    propuesta,
+):
+    app._mostrar_diagnostico(propuesta)
+
+    interfaz["expander"].assert_not_called()
+    interfaz["json"].assert_not_called()
+
+
+def test_diagnostico_sin_respuesta(sesion, interfaz):
+    sesion["rt_mostrar_debug"] = True
+
+    app._mostrar_diagnostico(None)
+
+    interfaz["json"].assert_called_once()
+    interfaz["caption"].assert_called_once()
+
+
+def test_diagnostico_publico(
+    sesion,
+    interfaz,
+    propuesta,
+):
+    sesion["rt_mostrar_debug"] = True
+    app._actualizar_estado(propuesta)
+
+    app._mostrar_diagnostico(propuesta)
+
+    assert interfaz["json"].call_count == 2
+
+    datos = interfaz["json"].call_args.args[0]
+
+    assert datos["thread_id"] == propuesta.thread_id
+    assert datos["pendiente_hitl"] is True
+    assert datos["turnos_consumidos"] == 1
+
+    assert "log" not in datos
+    assert "traza_tools" not in datos
+    assert "tool_calls_turno" not in datos
+    assert "api_key" not in datos
+    assert "session_token" not in datos
