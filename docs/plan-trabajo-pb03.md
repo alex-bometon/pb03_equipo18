@@ -304,7 +304,7 @@ La integración definitiva con FastAPI se realizará en la fase 08.
 
 ### Fase 09 — Streamlit como cliente HTTP
 
-**Rama:** feature/streamlit-http-client.
+**Rama:** feature/streamlit-http.
 
 **Dependencias:** fases 03, 04 y 08.
 
