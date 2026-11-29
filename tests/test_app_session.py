@@ -4,8 +4,10 @@ import pytest
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, Mock
 from uuid import UUID
+from pathlib import Path
 
 import app
+from streamlit.testing.v1 import AppTest
 
 from api.error_catalog import ErrorCode
 from api_client import (
@@ -665,7 +667,13 @@ def test_acceder_api_key(
 
 @pytest.mark.parametrize(
     "secreto",
-    ["", "   ", "clave con espacios"],
+    [
+        "",
+        "   ",
+        "clave con espacios",
+        "clave-con-ñ",
+        "clave\x00invalida",
+    ],
 )
 def test_acceder_api_key_invalida(
     cliente,
@@ -2904,3 +2912,64 @@ def test_enviar_consulta(
     app._iniciar_sesion()
 
     cliente.ask.assert_called_once()
+
+
+
+# =========================================================
+# ARRANQUE DE LA INTERFAZ
+# =========================================================
+
+
+def test_arranque_streamlit(monkeypatch):
+    """Comprueba el arranque y un rerun sin peticiones duplicadas."""
+    monkeypatch.setenv(
+        "API_BASE_URL",
+        "http://localhost:8000",
+    )
+
+    health = Mock(
+        return_value=HealthOut(
+            status="ok",
+            storage="postgres",
+        )
+    )
+
+    monkeypatch.setattr(
+        ApiClient,
+        "health",
+        health,
+    )
+
+    monkeypatch.setattr(
+        ApiClient,
+        "_peticion",
+        Mock(
+            side_effect=AssertionError(
+                "Petición HTTP inesperada durante el arranque."
+            )
+        ),
+    )
+
+    interfaz = AppTest.from_file(
+        str(Path(__file__).resolve().parents[1] / "app.py"),
+        default_timeout=15,
+    )
+
+    interfaz.run()
+
+    assert len(interfaz.exception) == 0
+
+    assert interfaz.session_state["rt_estado_backend"] == (
+        "disponible"
+    )
+
+    assert interfaz.session_state["rt_modo_acceso"] is None
+    assert interfaz.session_state["rt_thread_id"] is None
+
+    health.assert_called_once_with()
+
+    interfaz.run()
+
+    assert len(interfaz.exception) == 0
+
+    health.assert_called_once_with()

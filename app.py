@@ -1,40 +1,17 @@
-"""Cliente Streamlit de ReciclaTIA PB02.
+"""Cliente HTTP Streamlit de ReciclaTIA.
 
-La interfaz no ejecuta nodos ni herramientas directamente. Toda consulta
-se procesa mediante la API pública de src.agent y su checkpoint LangGraph.
+Gestiona la interacción, la sesión del consumidor y la presentación
+de resultados mediante los contratos públicos de FastAPI.
 """
 
 from __future__ import annotations
 
-from copy import deepcopy
-from io import BytesIO
-from pathlib import Path
 from typing import Any
 from uuid import UUID
-from PIL import Image, UnidentifiedImageError
 
 import pandas as pd
 import streamlit as st
-from PIL import Image, UnidentifiedImageError
-from pydantic import ValidationError
 
-from config import (
-    GEO_MAX_LATITUDE,
-    GEO_MAX_LONGITUDE,
-    GEO_MIN_LATITUDE,
-    GEO_MIN_LONGITUDE,
-    MAX_STEPS_DEFAULT,
-    MAX_STEPS_LIMIT,
-    MAX_TURNS_DEFAULT,
-    MAX_TURNS_LIMIT,
-)
-from api_client import (
-    ApiClient,
-    ErrorCliente,
-    ErrorHTTP,
-    ErrorTransporte,
-    RespuestaIncompatible,
-)
 from api.error_catalog import ERROR_CATALOG, ErrorCode
 from api.schemas import (
     ApiKeyCreatedOut,
@@ -50,6 +27,23 @@ from api.schemas import (
     RegisterIn,
     UbicacionIn,
     UserOut,
+)
+from api_client import (
+    ApiClient,
+    ErrorCliente,
+    ErrorHTTP,
+    ErrorTransporte,
+    RespuestaIncompatible,
+)
+from config import (
+    GEO_MAX_LATITUDE,
+    GEO_MAX_LONGITUDE,
+    GEO_MIN_LATITUDE,
+    GEO_MIN_LONGITUDE,
+    MAX_PREGUNTA_CARACTERES,
+    MAX_STEPS_DEFAULT,
+    MAX_STEPS_LIMIT,
+    MAX_TURNS_DEFAULT,
 )
 from src.enums import ApiKeyRole
 
@@ -257,7 +251,7 @@ def _acceder_api_key(
 
     secreto = api_key.strip()
 
-    if not secreto or any(caracter.isspace() for caracter in secreto):
+    if not secreto or any(not 33 <= ord(caracter) <= 126 for caracter in secreto):
         raise ValueError("La API key no es válida.")
 
     identidad = cliente.get_api_key_identity(secreto)
@@ -790,6 +784,11 @@ def _gestionar_error_operativo(error: ErrorCliente) -> None:
             and codigo != ErrorCode.SERVER_BUSY
         ):
             sesion["rt_hilo_disponible"] = False
+
+            mensaje += (
+                " No se ha confirmado el estado operativo del hilo. "
+                "Inicia una nueva conversación."
+            )
 
     elif isinstance(
         error,

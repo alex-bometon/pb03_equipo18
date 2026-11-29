@@ -362,7 +362,12 @@ def test_error_transporte_sin_reintentos(
 # =========================================================
 
 
-def test_importacion_sin_inicializar_backend():
+
+@pytest.mark.parametrize(
+    "modulo",
+    ["api_client", "app"],
+)
+def test_importacion_sin_inicializar_backend(modulo):
     entorno = os.environ.copy()
 
     for variable in (
@@ -375,17 +380,27 @@ def test_importacion_sin_inicializar_backend():
         entorno.pop(variable, None)
 
     script = """
+import importlib
 import sys
-import api_client
+
+importlib.import_module(sys.argv[1])
 
 modulos = (
     "api.main",
+    "api.dependencies",
+    "api.service",
+    "api.auth_service",
     "src.agent",
     "src.graph",
+    "src.state",
+    "src.nodes",
+    "src.retrieve",
     "src.db",
     "chromadb",
     "langgraph",
     "google.genai",
+    "psycopg",
+    "sqlmodel",
 )
 
 for modulo in modulos:
@@ -393,7 +408,7 @@ for modulo in modulos:
 """
 
     resultado = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", script, modulo],
         env=entorno,
         capture_output=True,
         text=True,
@@ -402,6 +417,7 @@ for modulo in modulos:
     )
 
     assert resultado.returncode == 0, resultado.stderr
+
 
 
 
